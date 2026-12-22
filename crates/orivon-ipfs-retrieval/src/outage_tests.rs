@@ -426,3 +426,85 @@ async fn a_name_nobody_hosts_is_answered_at_once() {
     assert!(says_nobody(&err), "{err}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }
+
+#[tokio::test]
+async fn two_entries_of_one_host_are_one_server() {
+    let server = serve_slowly(FIRST, 2, Duration::from_millis(200)).await;
+    let store = memory();
+    let base = format!("/ip4/{}/tcp/{}/http", server.addr.ip(), server.addr.port());
+    let provider =
+        orivon_ipfs_routing::Provider::from_parts(None, vec![base.clone(), base]).unwrap();
+    let retriever = retriever(store);
+
+    let (block, _) = retriever
+        .fetch_from_providers_with_source(&cid_from_data(CODEC_RAW, FIRST), &[provider], None)
+        .await
+        .unwrap();
+
+    assert_eq!(block.data(), FIRST);
+    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_server_still_answering_is_not_asked_for_the_block_again() {
+    let server = serve_slowly(FIRST, 4, Duration::from_millis(300)).await;
+    let retriever = knowing(memory(), &[&server]);
+    let cid = cid_from_data(CODEC_RAW, FIRST);
+    let provider = orivon_ipfs_routing::Provider::from_parts(
+        None,
+        vec![format!(
+            "/ip4/{}/tcp/{}/http",
+            server.addr.ip(),
+            server.addr.port()
+        )],
+    )
+    .unwrap();
+    let providers = [provider];
+
+    let (one, two) = tokio::join!(
+        retriever.fetch_from_providers_with_source(&cid, &providers, None),
+        retriever.fetch_from_providers_with_source(&cid, &providers, None),
+    );
+
+    assert_eq!(one.unwrap().0.data(), FIRST);
+    assert_eq!(two.unwrap().0.data(), FIRST);
+    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_second_server_is_dropped_at_the_first_ones_headers() {
+    let coming = serve_slowly(FIRST, 4, Duration::from_millis(300)).await;
+    let late = serve(|_, _| Answer::Hang).await;
+    let retriever = knowing(memory(), &[&coming, &late]);
+
+    let started = Instant::now();
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+
+    assert!(started.elapsed() < Duration::from_secs(4));
+    assert_eq!(coming.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_server_dropped_at_the_others_headers_is_asked_when_that_one_fails() {
+    // headers at once, then a block that is not the one asked for
+    let wrong = serve_slowly(SECOND, 2, Duration::from_millis(100)).await;
+    let right = serve(|line, _| {
+        std::thread::sleep(Duration::from_millis(50));
+        block_asked_for(line)
+    })
+    .await;
+    let retriever = knowing(memory(), &[&wrong, &right]);
+
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+}
+
+#[tokio::test]
+async fn a_hanging_server_does_not_delay_the_other() {
+    let hanging = serve(|_, _| Answer::Hang).await;
+    let answering = serve(|line, _| block_asked_for(line)).await;
+    let retriever = knowing(memory(), &[&hanging, &answering]);
+
+    let started = Instant::now();
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}

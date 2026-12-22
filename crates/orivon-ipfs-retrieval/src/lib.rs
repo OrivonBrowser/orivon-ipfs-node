@@ -76,14 +76,19 @@ const MAX_OUTAGE_PAUSE: Duration = Duration::from_secs(3);
 /// A lookup that did not finish is made once more when the first one left time
 /// for it inside the request.
 const LOOKUP_AGAIN_WITHIN: Duration = Duration::from_secs(20);
-const HTTP_PROVIDER_RACE_WIDTH: usize = 2;
-const HTTP_PROVIDER_HEDGE_AFTER: Duration = Duration::from_millis(250);
+// One server is asked for a block. Another is asked beside it only when the
+// first has sent no headers for this long: a transfer that is merely slow is
+// not helped by a second one sharing its line.
+const HTTP_PROVIDER_RACE_WIDTH: usize = 1;
+const HTTP_PROVIDER_HEDGE_AFTER: Duration = Duration::from_secs(5);
+#[cfg(test)]
 const SINGLE_HTTP_PROVIDER_SELF_HEDGE_AFTER: Duration = Duration::from_millis(200);
 const SINGLE_HTTP_PROVIDER_BITSWAP_HEDGE_AFTER: Duration = Duration::from_millis(150);
 const HTTP_PROVIDER_SCORE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_HTTP_PROVIDER_SCORE_ENTRIES: usize = 64;
 const DISABLE_HTTP_PROVIDER_SCORING_ENV: &str = "ORIVON_IPFS_DISABLE_HTTP_PROVIDER_SCORING";
 const DISABLE_SINGLE_HTTP_SELF_HEDGE_ENV: &str = "ORIVON_IPFS_DISABLE_SINGLE_HTTP_SELF_HEDGE";
+#[cfg(test)]
 const SINGLE_HTTP_SELF_HEDGE_AFTER_MS_ENV: &str = "ORIVON_IPFS_SINGLE_HTTP_SELF_HEDGE_AFTER_MS";
 const SINGLE_HTTP_SELF_HEDGE_MIN_SCORE_MS_ENV: &str =
     "ORIVON_IPFS_SINGLE_HTTP_SELF_HEDGE_MIN_SCORE_MS";
@@ -424,6 +429,7 @@ pub struct HttpRetriever {
     http_provider_scores: Arc<tokio::sync::Mutex<HashMap<String, HttpProviderScore>>>,
     set_aside: SetAside,
     receiving: Receiving,
+    asking: Asking,
     bitswap_dnsaddr_cache: Arc<tokio::sync::Mutex<SharedDnsaddrCache>>,
     bitswap_dns_ip_cache: Arc<tokio::sync::Mutex<SharedDnsIpCache>>,
     top_level_bitswap_provider_preconnect_counts: Arc<tokio::sync::Mutex<HashMap<String, usize>>>,
@@ -515,6 +521,37 @@ impl Receiving {
     }
 }
 
+/// The requests under way, so that a server is never asked for a block it is
+/// still being asked for: whoever comes second waits, then reads the store.
+#[derive(Clone, Default)]
+struct Asking {
+    turns: Arc<std::sync::Mutex<HashMap<AskKey, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
+}
+
+type AskKey = (BlockPartition, Cid, Option<String>, Option<u16>);
+
+impl Asking {
+    fn turn(&self, partition: &BlockPartition, cid: Cid, base: &Url) -> Arc<tokio::sync::Mutex<()>> {
+        let key = (
+            partition.clone(),
+            cid,
+            base.host_str().map(str::to_owned),
+            base.port(),
+        );
+        let mut turns = self
+            .turns
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        turns.retain(|_, turn| turn.strong_count() > 0);
+        if let Some(turn) = turns.get(&key).and_then(std::sync::Weak::upgrade) {
+            return turn;
+        }
+        let turn = Arc::new(tokio::sync::Mutex::new(()));
+        turns.insert(key, Arc::downgrade(&turn));
+        turn
+    }
+}
+
 struct ReceivingGuard {
     receiving: Receiving,
     cid: Cid,
@@ -557,6 +594,30 @@ impl NetworkAsk {
 
 tokio::task_local! {
     static NETWORK_ASK: Arc<NetworkAsk>;
+    /// The attempts racing for one block and which of them this is.
+    static RACE: (FirstHeaders, usize);
+}
+
+/// Which attempt of a race was first to be sent a block's headers.
+type FirstHeaders = Arc<tokio::sync::watch::Sender<Option<usize>>>;
+
+/// Tells the race this attempt belongs to, if any, that its block is coming.
+fn headers_arrived() {
+    let _ = RACE.try_with(|(first, attempt)| {
+        first.send_if_modified(|winner| {
+            let claimed = winner.is_none();
+            if claimed {
+                *winner = Some(*attempt);
+            }
+            claimed
+        });
+    });
+}
+
+enum Raced {
+    Answered(HttpProviderCandidateResult),
+    /// Another attempt's headers came first.
+    Dropped(usize, ScoredHttpProviderBase),
 }
 
 /// Records that a server of the block being fetched failed, or was passed
@@ -606,6 +667,7 @@ impl HttpRetriever {
             http_provider_scores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             set_aside: SetAside::default(),
             receiving: Receiving::default(),
+            asking: Asking::default(),
             bitswap_dnsaddr_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             bitswap_dns_ip_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             top_level_bitswap_provider_preconnect_counts: Arc::new(tokio::sync::Mutex::new(
@@ -1621,7 +1683,9 @@ impl HttpRetriever {
     fn http_provider_bases_to_ask(&self, providers: &[Provider]) -> Vec<Url> {
         let mut open = Vec::new();
         let mut resting = Vec::new();
-        for base in providers.iter().flat_map(|provider| &provider.http_urls) {
+        let mut hosts = std::collections::HashSet::new();
+        let bases = providers.iter().flat_map(|provider| &provider.http_urls);
+        for base in bases.filter(|base| hosts.insert((base.host_str(), base.port()))) {
             match self.set_aside.standing(base.as_str()) {
                 Standing::Open => open.push(base.clone()),
                 Standing::Resting { until, not_before } => {
@@ -2950,20 +3014,22 @@ impl HttpRetriever {
             }
         }
 
-        let mut next_bases = candidates.into_iter().enumerate();
+        let mut next_bases: std::collections::VecDeque<_> =
+            candidates.into_iter().enumerate().collect();
+        let first_headers: FirstHeaders = Arc::new(tokio::sync::watch::Sender::new(None));
         let mut pending = FuturesUnordered::new();
         let mut attempted_provider_count = 0usize;
         let mut failed_provider_count = 0usize;
         for _ in 0..HTTP_PROVIDER_RACE_WIDTH {
-            let Some((scheduled_index, candidate)) = next_bases.next() else {
+            let Some((scheduled_index, candidate)) = next_bases.pop_front() else {
                 break;
             };
             attempted_provider_count += 1;
-            pending.push(self.fetch_from_http_provider_candidate_with_index(
+            pending.push(self.race_http_provider_candidate(
                 *cid,
                 scheduled_index,
                 candidate,
-                0,
+                first_headers.clone(),
             ));
         }
 
@@ -2977,8 +3043,16 @@ impl HttpRetriever {
                 biased;
 
                 result = pending.next() => {
-                    let Some(result) = result else {
+                    let Some(raced) = result else {
                         break;
+                    };
+                    let result = match raced {
+                        Raced::Answered(result) => result,
+                        // Kept for its turn should the other one fail.
+                        Raced::Dropped(index, candidate) => {
+                            next_bases.push_front((index, candidate));
+                            continue;
+                        }
                     };
                     completion_seen_before_hedge = true;
                     match result.result {
@@ -3010,14 +3084,21 @@ impl HttpRetriever {
                         }
                         Err(_) => {
                             failed_provider_count += 1;
-                            if let Some((scheduled_index, candidate)) = next_bases.next() {
+                            first_headers.send_if_modified(|winner| {
+                                let held = *winner == Some(result.provider_index);
+                                if held {
+                                    *winner = None;
+                                }
+                                held
+                            });
+                            if let Some((scheduled_index, candidate)) = next_bases.pop_front() {
                                 attempted_provider_count += 1;
-                                pending.push(self.fetch_from_http_provider_candidate_with_index(
-                                    *cid,
-                                    scheduled_index,
-                                    candidate,
-                                    0,
-                                ));
+                                pending.push(self.race_http_provider_candidate(
+                *cid,
+                scheduled_index,
+                candidate,
+                first_headers.clone(),
+            ));
                             }
                         }
                     }
@@ -3032,7 +3113,7 @@ impl HttpRetriever {
                         continue;
                     }
                     hedge_fired = true;
-                    if let Some((scheduled_index, candidate)) = next_bases.next() {
+                    if let Some((scheduled_index, candidate)) = next_bases.pop_front() {
                         tracing::info!(
                             phase = "http_provider_hedge",
                             cid = %cid,
@@ -3049,12 +3130,12 @@ impl HttpRetriever {
                             remaining_provider_count = next_bases.len()
                         );
                         attempted_provider_count += 1;
-                        pending.push(self.fetch_from_http_provider_candidate_with_index(
-                            *cid,
-                            scheduled_index,
-                            candidate,
-                            0,
-                        ));
+                        pending.push(self.race_http_provider_candidate(
+                *cid,
+                scheduled_index,
+                candidate,
+                first_headers.clone(),
+            ));
                     }
                 }
             }
@@ -3413,9 +3494,6 @@ impl HttpRetriever {
             candidate.clone(),
             0,
         ));
-        let self_hedge_after = single_http_provider_self_hedge_after();
-        let hedge = tokio::time::sleep(self_hedge_after);
-        tokio::pin!(hedge);
         let mut attempted_provider_count = 1usize;
         let mut failed_provider_count = 0usize;
         let mut hedge_fired = false;
@@ -3501,7 +3579,6 @@ impl HttpRetriever {
                                     phase = "http_provider_self_hedge",
                                     cid = %cid,
                                     provider = %candidate.base,
-                                    timeout_ms = self_hedge_after.as_millis(),
                                     provider_index = 0,
                                     attempt_index = 1usize,
                                     original_provider_rank = candidate.original_index + 1,
@@ -3522,35 +3599,6 @@ impl HttpRetriever {
                         }
                     }
                 }
-                _ = &mut hedge, if !hedge_fired => {
-                    if self.receiving.contains(cid) {
-                        hedge.as_mut().reset(tokio::time::Instant::now() + self_hedge_after);
-                        continue;
-                    }
-                    hedge_fired = true;
-                    attempted_provider_count += 1;
-                    tracing::info!(
-                        phase = "http_provider_self_hedge",
-                        cid = %cid,
-                        provider = %candidate.base,
-                        timeout_ms = self_hedge_after.as_millis(),
-                        provider_index = 0,
-                        attempt_index = 1usize,
-                        original_provider_rank = candidate.original_index + 1,
-                        provider_scored = candidate.score_elapsed.is_some(),
-                        provider_score_ms = candidate
-                            .score_elapsed
-                            .map(|elapsed| elapsed.as_millis())
-                            .unwrap_or_default(),
-                        reason = "slow_single_provider"
-                    );
-                    pending.push(self.fetch_from_http_provider_candidate_with_index(
-                        *cid,
-                        0,
-                        candidate.clone(),
-                        1,
-                    ));
-                }
             }
         }
 
@@ -3567,6 +3615,34 @@ impl HttpRetriever {
             elapsed_ms = started.elapsed().as_millis()
         );
         Ok(None)
+    }
+
+    /// One attempt of a race, dropped when another's headers arrive first.
+    async fn race_http_provider_candidate(
+        &self,
+        cid: Cid,
+        provider_index: usize,
+        candidate: ScoredHttpProviderBase,
+        first: FirstHeaders,
+    ) -> Raced {
+        let mut first_headers = first.subscribe();
+        let attempt = RACE.scope(
+            (first, provider_index),
+            self.fetch_from_http_provider_candidate_with_index(
+                cid,
+                provider_index,
+                candidate.clone(),
+                0,
+            ),
+        );
+        tokio::select! {
+            biased;
+
+            result = attempt => Raced::Answered(result),
+            _ = first_headers.wait_for(|winner| winner.is_some_and(|at| at != provider_index)) => {
+                Raced::Dropped(provider_index, candidate)
+            }
+        }
     }
 
     async fn fetch_from_http_provider_candidate_with_index(
@@ -3603,6 +3679,19 @@ impl HttpRetriever {
         trace: HttpProviderCandidateTrace,
     ) -> Result<Block> {
         let mut cancel_trace = HttpProviderCandidateCancelTrace::new(cid, base.clone(), trace);
+        let turn = self.asking.turn(self.store.partition(), cid, &base);
+        cancel_trace.set_stage("waiting_turn");
+        let _turn = match turn.try_lock() {
+            Ok(held) => held,
+            Err(_) => {
+                let held = turn.lock().await;
+                if let Some(block) = self.store.get(&cid)? {
+                    cancel_trace.complete();
+                    return Ok(block);
+                }
+                held
+            }
+        };
         let limiter_started = Instant::now();
         cancel_trace.set_stage("waiting_limiter");
         let _permit = match self
@@ -3948,6 +4037,7 @@ impl HttpRetriever {
                 DEFAULT_MAX_BLOCK_SIZE,
                 |status| {
                     if (200..300).contains(&status) {
+                        headers_arrived();
                         arriving = Some(receiving.start(*cid));
                     }
                 },
@@ -4017,6 +4107,7 @@ impl HttpRetriever {
             };
             let headers_elapsed = started.elapsed();
             cancel_trace.set_stage("reading_body");
+            headers_arrived();
             let _arriving = self.receiving.start(*cid);
             let body =
                 limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE, HTTP_PROVIDER_SILENCE)
@@ -6444,6 +6535,7 @@ fn single_http_provider_self_hedge_enabled() -> bool {
     std::env::var_os(DISABLE_SINGLE_HTTP_SELF_HEDGE_ENV).is_none()
 }
 
+#[cfg(test)]
 fn single_http_provider_self_hedge_after() -> Duration {
     std::env::var_os(SINGLE_HTTP_SELF_HEDGE_AFTER_MS_ENV)
         .and_then(|value| value.to_string_lossy().parse::<u64>().ok())
@@ -14422,7 +14514,7 @@ mod bitswap_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn races_http_provider_candidates_and_returns_first_verified_block() {
+    async fn a_wrong_answer_is_followed_by_the_next_server() {
         let expected = b"verified fast HTTP provider block";
         let invalid = b"slow invalid HTTP provider block";
         let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, expected);
@@ -14451,7 +14543,6 @@ mod bitswap_tests {
         )
         .unwrap_or_else(|_| panic!("failed to build HTTP providers"));
 
-        let started = Instant::now();
         let (block, source) = retriever
             .fetch_from_providers_with_source(&cid, &[provider], None)
             .await
@@ -14459,10 +14550,6 @@ mod bitswap_tests {
 
         assert_eq!(source, RetrievalSource::HttpProvider);
         assert_eq!(block.data(), expected);
-        assert!(
-            started.elapsed() < Duration::from_millis(200),
-            "HTTP provider race should not wait for the slow invalid provider"
-        );
         assert_eq!(fast_requests.load(Ordering::Relaxed), 1);
         assert_eq!(slow_requests.load(Ordering::Relaxed), 1);
         assert_eq!(store.get(&cid).unwrap().unwrap().data(), expected);
@@ -14471,7 +14558,7 @@ mod bitswap_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn hedges_slow_http_provider_race_with_extra_candidate() {
+    async fn two_silent_servers_get_a_third_beside_them() {
         let expected = b"verified hedged HTTP provider block";
         let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, expected);
         let slow_requests = Arc::new(AtomicU64::new(0));
@@ -14498,7 +14585,7 @@ mod bitswap_tests {
 
         let started = Instant::now();
         let (block, source) = tokio::time::timeout(
-            Duration::from_secs(2),
+            HTTP_PROVIDER_HEDGE_AFTER + Duration::from_secs(2),
             retriever.fetch_from_providers_with_source(&cid, &[provider], None),
         )
         .await
@@ -14508,8 +14595,8 @@ mod bitswap_tests {
         assert_eq!(source, RetrievalSource::HttpProvider);
         assert_eq!(block.data(), expected);
         assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "hedged provider should return before the base HTTP timeout"
+            started.elapsed() >= HTTP_PROVIDER_HEDGE_AFTER,
+            "a third server is not asked before the first two have been silent"
         );
         assert_eq!(fast_requests.load(Ordering::Relaxed), 1);
         assert_eq!(slow_requests.load(Ordering::Relaxed), 2);
@@ -14574,10 +14661,11 @@ mod bitswap_tests {
         assert_eq!(block.data(), expected);
         assert!(
             started.elapsed() < HTTP_PROVIDER_HEDGE_AFTER,
-            "scored fast provider should be in the initial race window"
+            "the server known to be fast should be the one asked"
         );
         assert_eq!(fast_requests.load(Ordering::Relaxed), 2);
-        assert_eq!(slow_requests.load(Ordering::Relaxed), 1);
+        // The other one is dropped at these headers, maybe before it is sent.
+        assert!(slow_requests.load(Ordering::Relaxed) <= 1);
         assert_eq!(store.get(&cid).unwrap().unwrap().data(), expected);
         slow_a_task.abort();
         slow_b_task.abort();
@@ -14585,7 +14673,7 @@ mod bitswap_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn self_hedges_slow_single_http_provider() {
+    async fn a_slow_only_server_is_asked_once() {
         let expected = b"verified single HTTP self hedge block";
         let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, expected);
         let self_hedge_after = single_http_provider_self_hedge_after();
@@ -14610,7 +14698,6 @@ mod bitswap_tests {
         )
         .unwrap_or_else(|_| panic!("failed to build single HTTP provider"));
 
-        let started = Instant::now();
         let (block, source) = retriever
             .fetch_from_providers_with_source(&cid, &[provider], None)
             .await
@@ -14618,11 +14705,7 @@ mod bitswap_tests {
 
         assert_eq!(source, RetrievalSource::HttpProvider);
         assert_eq!(block.data(), expected);
-        assert!(
-            started.elapsed() < self_hedge_after + Duration::from_millis(250),
-            "self hedge should return before the first slow request"
-        );
-        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
         assert_eq!(store.get(&cid).unwrap().unwrap().data(), expected);
         task.abort();
     }
