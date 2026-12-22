@@ -2700,6 +2700,10 @@ async fn serve_raw_block(
     Ok(response)
 }
 
+/// The longest a raw block's request goes without an answer: a caller that
+/// stops waiting at 45 s would learn nothing.
+const RAW_BLOCK_ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(35);
+
 /// The bytes of one block. Through a `FetchingBlockProvider` the fetch is
 /// verified against the CID before it is stored, and its failures keep their
 /// type; any other provider answers from what it holds.
@@ -2709,10 +2713,12 @@ async fn fetch_raw_block(
     cid: &Cid,
 ) -> Result<Vec<u8>, GatewayError> {
     if let Some(fetching) = provider.as_any().downcast_ref::<FetchingBlockProvider>() {
-        return fetching
-            .scoped(partition)
-            .fetch_verified_block(cid)
+        let fetching = fetching.scoped(partition);
+        // Answering ends the wait and not the transfer, which the next ask of
+        // this block joins.
+        return tokio::time::timeout(RAW_BLOCK_ANSWER_WITHIN, fetching.fetch_verified_block(cid))
             .await
+            .map_err(|_| GatewayError::StillFetching)?
             .map(|block| block.into_parts().1)
             .map_err(raw_block_fetch_error);
     }
@@ -3736,6 +3742,7 @@ enum GatewayError {
     BadGateway(String),
     GatewayTimeout(String),
     LookupUnfinished(String),
+    StillFetching,
     Internal(String),
 }
 
@@ -3801,6 +3808,13 @@ fn gateway_error(err: GatewayError) -> Response {
             "Service Unavailable",
             msg,
             Some("provider_lookup_unfinished"),
+            Some("1"),
+        ),
+        GatewayError::StillFetching => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service Unavailable",
+            "the block is still being fetched".into(),
+            Some("block_still_arriving"),
             Some("1"),
         ),
         GatewayError::Internal(msg) => (
@@ -6252,6 +6266,13 @@ mod tests {
         let response = gateway_error(raw_block_fetch_error(RetrievalError::LookupUnfinished(
             "http: request timed out".into(),
         )));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "1");
+    }
+
+    #[test]
+    fn a_block_still_being_fetched_is_to_be_asked_for_again() {
+        let response = gateway_error(GatewayError::StillFetching);
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "1");
     }

@@ -76,10 +76,14 @@ const MAX_OUTAGE_PAUSE: Duration = Duration::from_secs(3);
 /// A lookup that did not finish is made once more when the first one left time
 /// for it inside the request.
 const LOOKUP_AGAIN_WITHIN: Duration = Duration::from_secs(20);
-// One server is asked for a block. Another is asked beside it only when the
-// first has sent no headers for this long: a transfer that is merely slow is
-// not helped by a second one sharing its line.
-const HTTP_PROVIDER_RACE_WIDTH: usize = 1;
+/// Both lookups together, so that the answer that says why still reaches a
+/// caller that stops waiting at 45 s.
+const LOOKUPS_WITHIN: Duration = Duration::from_secs(30);
+// Two servers are asked for a block only until one of them sends its headers:
+// the other is dropped there, before its body costs anything, since a second
+// transfer sharing a slow line helps neither. A further one is asked beside
+// them only when neither has sent headers for this long.
+const HTTP_PROVIDER_RACE_WIDTH: usize = 2;
 const HTTP_PROVIDER_HEDGE_AFTER: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const SINGLE_HTTP_PROVIDER_SELF_HEDGE_AFTER: Duration = Duration::from_millis(200);
@@ -573,13 +577,16 @@ impl Drop for ReceivingGuard {
 /// are resting, and the earliest time asking again could help.
 struct NetworkAsk {
     include_resting: bool,
+    /// Every lookup of the request has ended by then.
+    lookup_by: Instant,
     ask_again_at: std::sync::Mutex<Option<Instant>>,
 }
 
 impl NetworkAsk {
-    fn new(include_resting: bool) -> Self {
+    fn new(include_resting: bool, lookup_by: Instant) -> Self {
         Self {
             include_resting,
+            lookup_by,
             ask_again_at: std::sync::Mutex::new(None),
         }
     }
@@ -858,7 +865,7 @@ impl HttpRetriever {
         started: Instant,
     ) -> Result<(Block, RetrievalSource)> {
         let mut pause = FIRST_OUTAGE_PAUSE;
-        let mut ask = Arc::new(NetworkAsk::new(false));
+        let mut ask = Arc::new(NetworkAsk::new(false, started + LOOKUPS_WITHIN));
         let mut lookup_repeated = false;
         let mut result = NETWORK_ASK
             .scope(ask.clone(), Box::pin(self.ask_once(cid, context.clone())))
@@ -894,7 +901,7 @@ impl HttpRetriever {
             if let Some(block) = self.recheck_block_store(cid)? {
                 return Ok((block, RetrievalSource::Cache));
             }
-            ask = Arc::new(NetworkAsk::new(true));
+            ask = Arc::new(NetworkAsk::new(true, started + LOOKUPS_WITHIN));
             result = NETWORK_ASK
                 .scope(ask.clone(), Box::pin(self.ask_once(cid, context.clone())))
                 .await;
@@ -915,6 +922,21 @@ impl HttpRetriever {
                 }
                 err => err,
             })
+    }
+
+    /// The routing's answer for `cid`, or a lookup left unfinished at the
+    /// request's deadline for one.
+    async fn lookup(
+        &self,
+        cid: &Cid,
+    ) -> std::result::Result<Vec<Provider>, orivon_ipfs_routing::RoutingError> {
+        let lookup = self.routing.providers(cid);
+        let Ok(by) = NETWORK_ASK.try_with(|ask| ask.lookup_by) else {
+            return lookup.await;
+        };
+        timeout(by.saturating_duration_since(Instant::now()), lookup)
+            .await
+            .unwrap_or(Err(orivon_ipfs_routing::RoutingError::WalkUnfinished))
     }
 
     async fn ask_network_for_block(
@@ -946,7 +968,7 @@ impl HttpRetriever {
                 let recent_peers = self.recent_bitswap_peers_for_fetch().await;
                 let (providers, provider_lookup_elapsed_ms) = if recent_peers.is_empty() {
                     let routing_started = Instant::now();
-                    let provider_lookup = self.routing.providers(cid);
+                    let provider_lookup = self.lookup(cid);
                     tokio::pin!(provider_lookup);
                     let late_peers = self
                         .wait_for_recent_bitswap_peers_for_fetch(BITSWAP_SESSION_LATE_PEER_WAIT);
@@ -1173,7 +1195,7 @@ impl HttpRetriever {
                                 elapsed_ms = pre_lookup_started.elapsed().as_millis()
                             );
                             let routing_started = Instant::now();
-                            match self.routing.providers(cid).await {
+                            match self.lookup(cid).await {
                                 Ok(providers) => (providers, routing_started.elapsed().as_millis()),
                                 Err(err) => {
                                     tracing::info!(
@@ -1195,7 +1217,7 @@ impl HttpRetriever {
                                 elapsed_ms = pre_lookup_started.elapsed().as_millis()
                             );
                             let routing_started = Instant::now();
-                            let provider_lookup = self.routing.providers(cid);
+                            let provider_lookup = self.lookup(cid);
                             tokio::pin!(provider_lookup);
                             let providers = tokio::select! {
                                 shortcut_result = &mut shortcut => {
