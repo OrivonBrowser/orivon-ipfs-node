@@ -54,17 +54,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
+use tracing::Instrument;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
 use url::Url;
 
 const BAD_BITSWAP_PROVIDER_TTL: Duration = Duration::from_secs(30);
-const HTTP_PROVIDER_TIMEOUT: Duration = Duration::from_secs(20);
-/// While every failure of a request may pass, it asks again until this long
-/// after it came. A caller that gives a block 45 s is answered before that:
-/// an ask already on its way is cut off at `OUTAGE_ASK_DEADLINE`.
-const OUTAGE_WAIT_WINDOW: Duration = Duration::from_secs(30);
-const OUTAGE_ASK_DEADLINE: Duration = Duration::from_secs(40);
+/// An HTTP provider is given up when it says nothing for this long: no
+/// headers, or no further byte of the block.
+const HTTP_PROVIDER_SILENCE: Duration = Duration::from_secs(20);
+/// The longest one block's transfer is left to run while bytes arrive: the
+/// time a caller that waits 45 s, pauses, and asks once more has for it.
+/// Reaching it says nothing against the server.
+const HTTP_PROVIDER_HARD_LIMIT: Duration = Duration::from_secs(120);
+/// While every failure of a request may pass, a new ask starts until this long
+/// after the request came. With `HTTP_PROVIDER_SILENCE` on top, a source that
+/// says nothing is still answered for within a caller's 45 s.
+const OUTAGE_WAIT_WINDOW: Duration = Duration::from_secs(25);
 const FIRST_OUTAGE_PAUSE: Duration = Duration::from_millis(500);
 const MAX_OUTAGE_PAUSE: Duration = Duration::from_secs(3);
 const HTTP_PROVIDER_RACE_WIDTH: usize = 2;
@@ -412,6 +418,7 @@ pub struct HttpRetriever {
     successful_bitswap_peers: Arc<tokio::sync::Mutex<HashMap<PeerId, SuccessfulBitswapPeer>>>,
     http_provider_scores: Arc<tokio::sync::Mutex<HashMap<String, HttpProviderScore>>>,
     set_aside: SetAside,
+    receiving: Receiving,
     bitswap_dnsaddr_cache: Arc<tokio::sync::Mutex<SharedDnsaddrCache>>,
     bitswap_dns_ip_cache: Arc<tokio::sync::Mutex<SharedDnsIpCache>>,
     top_level_bitswap_provider_preconnect_counts: Arc<tokio::sync::Mutex<HashMap<String, usize>>>,
@@ -474,6 +481,50 @@ impl RetrievalRequestContext {
 
 tokio::task_local! {
     static RETRIEVAL_REQUEST_CONTEXT: RetrievalRequestContext;
+}
+
+/// The blocks an HTTP provider is sending now. A second transfer of one of
+/// them would only take bandwidth from the first.
+#[derive(Clone, Default)]
+struct Receiving {
+    blocks: Arc<std::sync::Mutex<HashMap<Cid, usize>>>,
+}
+
+impl Receiving {
+    fn blocks(&self) -> std::sync::MutexGuard<'_, HashMap<Cid, usize>> {
+        self.blocks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn start(&self, cid: Cid) -> ReceivingGuard {
+        *self.blocks().entry(cid).or_default() += 1;
+        ReceivingGuard {
+            receiving: self.clone(),
+            cid,
+        }
+    }
+
+    fn contains(&self, cid: &Cid) -> bool {
+        self.blocks().contains_key(cid)
+    }
+}
+
+struct ReceivingGuard {
+    receiving: Receiving,
+    cid: Cid,
+}
+
+impl Drop for ReceivingGuard {
+    fn drop(&mut self) {
+        let mut blocks = self.receiving.blocks();
+        if let Some(count) = blocks.get_mut(&self.cid) {
+            *count -= 1;
+            if *count == 0 {
+                blocks.remove(&self.cid);
+            }
+        }
+    }
 }
 
 /// One ask of the network for a block: whether it also asks the servers that
@@ -541,7 +592,7 @@ impl HttpRetriever {
     pub fn new(routing: impl Into<ProviderRoutingClient>, store: SqliteBlockStore) -> Self {
         let http_provider_fetch_limit = max_concurrent_http_provider_fetches();
         Self {
-            client: timeout_http_client(HTTP_PROVIDER_TIMEOUT),
+            client: timeout_http_client(HTTP_PROVIDER_SILENCE),
             routing: routing.into(),
             store,
             bitswap: Arc::new(tokio::sync::Mutex::new(None)),
@@ -549,6 +600,7 @@ impl HttpRetriever {
             successful_bitswap_peers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             http_provider_scores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             set_aside: SetAside::default(),
+            receiving: Receiving::default(),
             bitswap_dnsaddr_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             bitswap_dns_ip_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             top_level_bitswap_provider_preconnect_counts: Arc::new(tokio::sync::Mutex::new(
@@ -651,7 +703,12 @@ impl HttpRetriever {
                     );
                     shared_block_fetch_result(result)
                 }
-                _ = tokio::time::sleep(BLOCK_FETCH_COALESCE_HEDGE_AFTER) => {
+                _ = async {
+                    tokio::time::sleep(BLOCK_FETCH_COALESCE_HEDGE_AFTER).await;
+                    while self.receiving.contains(&cid) {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                } => {
                     tracing::info!(
                         phase = "block_fetch_coalesced",
                         cid = %cid,
@@ -681,6 +738,8 @@ impl HttpRetriever {
         }
 
         let retriever = self.clone();
+        let inflight_map = self.inflight.clone();
+        let task_context = current_retrieval_request_context();
         let fetch = async move {
             Arc::new(
                 retriever
@@ -695,10 +754,21 @@ impl HttpRetriever {
         let inflight_count = inflight.len();
         drop(inflight);
 
-        let result = fetch.await;
-        let mut inflight = self.inflight.lock().await;
-        inflight.remove(&inflight_key);
-        drop(inflight);
+        // A task of its own: a caller that goes away does not stop a block
+        // that is on its way, so asking again finds it, or joins it.
+        let task = async move {
+            let result = fetch.await;
+            inflight_map.lock().await.remove(&inflight_key);
+            result
+        }
+        .in_current_span();
+        let task = match task_context {
+            Some(context) => tokio::spawn(with_retrieval_request_context(context, task)),
+            None => tokio::spawn(task),
+        };
+        let result = task.await.map_err(|err| {
+            RetrievalError::Bitswap(format!("block fetch stopped: {err}"))
+        })?;
         tracing::info!(
             phase = "block_fetch_coalesced",
             cid = %cid,
@@ -753,19 +823,12 @@ impl HttpRetriever {
                 return Ok((block, RetrievalSource::Cache));
             }
             ask = Arc::new(NetworkAsk::new(true));
-            let remaining = OUTAGE_ASK_DEADLINE.saturating_sub(started.elapsed());
-            result = match timeout(
-                remaining,
-                NETWORK_ASK.scope(
+            result = NETWORK_ASK
+                .scope(
                     ask.clone(),
                     Box::pin(self.ask_network_for_block(cid, context.clone())),
-                ),
-            )
-            .await
-            {
-                Ok(result) => result,
-                Err(_) => return Err(err),
-            };
+                )
+                .await;
         }
     }
 
@@ -2939,6 +3002,12 @@ impl HttpRetriever {
                 _ = &mut hedge, if !hedge_fired
                     && !completion_seen_before_hedge
                     && next_bases.len() > 0 => {
+                    if self.receiving.contains(cid) {
+                        hedge
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + HTTP_PROVIDER_HEDGE_AFTER);
+                        continue;
+                    }
                     hedge_fired = true;
                     if let Some((scheduled_index, candidate)) = next_bases.next() {
                         tracing::info!(
@@ -3393,8 +3462,16 @@ impl HttpRetriever {
                                     return Ok(None);
                                 }
                             }
-                            let told_to_wait = matches!(err, RetrievalError::HttpRetryLater { .. });
-                            if pending.is_empty() && !hedge_fired && !told_to_wait {
+                            // Asking again at once helps neither a server that
+                            // said when to come back nor a block too slow to end.
+                            let at_once = !matches!(
+                                err,
+                                RetrievalError::HttpRetryLater { .. }
+                                    | RetrievalError::HttpClient(
+                                        orivon_ipfs_namesys::wasi_http::WasiHttpError::TooSlow
+                                    )
+                            );
+                            if pending.is_empty() && !hedge_fired && at_once {
                                 attempted_provider_count += 1;
                                 hedge_fired = true;
                                 tracing::info!(
@@ -3423,6 +3500,10 @@ impl HttpRetriever {
                     }
                 }
                 _ = &mut hedge, if !hedge_fired => {
+                    if self.receiving.contains(cid) {
+                        hedge.as_mut().reset(tokio::time::Instant::now() + self_hedge_after);
+                        continue;
+                    }
                     hedge_fired = true;
                     attempted_provider_count += 1;
                     tracing::info!(
@@ -3833,13 +3914,25 @@ impl HttpRetriever {
             .join(&format!("/ipfs/{cid}?format=raw"))
             .map_err(RetrievalError::Url)?;
         cancel_trace.set_stage("waiting_headers");
-        let response = orivon_ipfs_namesys::wasi_http::get_allow_plaintext(
-            url.as_str(),
-            &[("accept", "application/vnd.ipld.raw")],
-            HTTP_PROVIDER_TIMEOUT,
-            DEFAULT_MAX_BLOCK_SIZE,
+        let receiving = &self.receiving;
+        let mut arriving = None;
+        let response = timeout(
+            HTTP_PROVIDER_HARD_LIMIT,
+            orivon_ipfs_namesys::wasi_http::get_allow_plaintext_while_moving(
+                url.as_str(),
+                &[("accept", "application/vnd.ipld.raw")],
+                HTTP_PROVIDER_SILENCE,
+                DEFAULT_MAX_BLOCK_SIZE,
+                |status| {
+                    if (200..300).contains(&status) {
+                        arriving = Some(receiving.start(*cid));
+                    }
+                },
+            ),
         )
-        .await?;
+        .await
+        .map_err(|_| too_slow())??;
+        drop(arriving);
         let headers_elapsed = started.elapsed();
         if !(200..300).contains(&response.status) {
             return Err(
@@ -3881,32 +3974,41 @@ impl HttpRetriever {
             .join(&format!("/ipfs/{cid}?format=raw"))
             .map_err(RetrievalError::Url)?;
         cancel_trace.set_stage("waiting_headers");
-        let response = match self
+        let request = self
             .client
             .get(url)
             .header("accept", "application/vnd.ipld.raw")
-            .send()
-            .await
-        {
-            Ok(response) => {
-                let header = response.headers().get("retry-after");
-                let header = header.and_then(|value| value.to_str().ok());
-                if let Some(err) = retry_later(response.status().as_u16(), header) {
-                    return Err(err);
+            .send();
+        let transfer = async {
+            let response = match timeout(HTTP_PROVIDER_SILENCE, request).await {
+                Ok(Ok(response)) => {
+                    let header = response.headers().get("retry-after");
+                    let header = header.and_then(|value| value.to_str().ok());
+                    if let Some(err) = retry_later(response.status().as_u16(), header) {
+                        return Err(err);
+                    }
+                    response.error_for_status()?
                 }
-                match response.error_for_status() {
-                    Ok(response) => response,
-                    Err(err) => return Err(err.into()),
-                }
-            }
-            Err(err) => return Err(err.into()),
+                Ok(Err(err)) => return Err(err.into()),
+                Err(_) => return Err(silent()),
+            };
+            let headers_elapsed = started.elapsed();
+            cancel_trace.set_stage("reading_body");
+            let _arriving = self.receiving.start(*cid);
+            let body =
+                limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE, HTTP_PROVIDER_SILENCE)
+                    .await?;
+            Ok((headers_elapsed, body))
         };
-        let headers_elapsed = started.elapsed();
-        cancel_trace.set_stage("reading_body");
-        let LimitedResponseBytes {
-            bytes,
-            stats: body_stats,
-        } = limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE).await?;
+        let (
+            headers_elapsed,
+            LimitedResponseBytes {
+                bytes,
+                stats: body_stats,
+            },
+        ) = timeout(HTTP_PROVIDER_HARD_LIMIT, transfer)
+            .await
+            .map_err(|_| too_slow())??;
         let body_elapsed = started.elapsed();
         cancel_trace.set_stage("verifying_block");
         verify_block(cid, &bytes)?;
@@ -6482,6 +6584,14 @@ fn http_provider_server_error_status(err: &RetrievalError) -> Option<u16> {
     }
 }
 
+fn silent() -> RetrievalError {
+    RetrievalError::HttpClient(orivon_ipfs_namesys::wasi_http::WasiHttpError::Timeout)
+}
+
+fn too_slow() -> RetrievalError {
+    RetrievalError::HttpClient(orivon_ipfs_namesys::wasi_http::WasiHttpError::TooSlow)
+}
+
 /// `Retry-After` in seconds; its date form is ignored.
 fn retry_later(status: u16, retry_after: Option<&str>) -> Option<RetrievalError> {
     if status != 429 && status != 503 {
@@ -6509,7 +6619,10 @@ impl HttpProviderFailure {
             | RetrievalError::HttpClient(orivon_ipfs_namesys::wasi_http::WasiHttpError::TooLarge(
                 _,
             )) => Self::WrongBytes,
-            RetrievalError::Core(_) | RetrievalError::Store(_) | RetrievalError::Url(_) => {
+            RetrievalError::Core(_)
+            | RetrievalError::Store(_)
+            | RetrievalError::Url(_)
+            | RetrievalError::HttpClient(orivon_ipfs_namesys::wasi_http::WasiHttpError::TooSlow) => {
                 Self::NotTheServers
             }
             RetrievalError::HttpStatus(status) if block_only(*status) => Self::NotTheServers,
@@ -10616,12 +10729,16 @@ struct LimitedResponseByteStats {
 async fn limited_response_bytes(
     response: reqwest::Response,
     max_size: usize,
+    silence: Duration,
 ) -> Result<LimitedResponseBytes> {
     let started = Instant::now();
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
     let mut first_chunk_elapsed = None;
-    while let Some(chunk) = stream.next().await {
+    while let Some(chunk) = timeout(silence, stream.next())
+        .await
+        .map_err(|_| silent())?
+    {
         let chunk = chunk?;
         first_chunk_elapsed.get_or_insert_with(|| started.elapsed());
         if body.len().saturating_add(chunk.len()) > max_size {
@@ -11764,10 +11881,9 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
 }
 
 #[cfg(not(target_os = "wasi"))]
-fn timeout_http_client(timeout: Duration) -> HttpClient {
+fn timeout_http_client(connect_timeout: Duration) -> HttpClient {
     reqwest::Client::builder()
-        .connect_timeout(timeout)
-        .timeout(timeout)
+        .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .expect("HTTP provider client config is valid")
@@ -16275,7 +16391,7 @@ mod bitswap_tests {
             .await
             .unwrap();
 
-        let response = limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE)
+        let response = limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE, Duration::from_secs(5))
             .await
             .unwrap();
 

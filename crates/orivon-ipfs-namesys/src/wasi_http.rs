@@ -49,6 +49,8 @@ pub enum WasiHttpError {
     TooLarge(usize),
     #[error("request timed out")]
     Timeout,
+    #[error("response still arriving at the time limit")]
+    TooSlow,
 }
 
 #[derive(Debug)]
@@ -106,12 +108,39 @@ async fn get_with(
     }
 }
 
+/// Like `get_allow_plaintext`, limited by silence instead of by the whole
+/// transfer: the status and headers, and then each piece of the body, must
+/// arrive within `silence`. `on_head` sees the status once it is in. A caller
+/// that wants a limit on the whole puts one around this.
+pub async fn get_allow_plaintext_while_moving(
+    url: &str,
+    headers: &[(&str, &str)],
+    silence: Duration,
+    max_body_bytes: usize,
+    on_head: impl FnOnce(u16),
+) -> Result<WasiHttpResponse, WasiHttpError> {
+    let response = tokio::time::timeout(silence, send(url, headers, true))
+        .await
+        .map_err(|_| WasiHttpError::Timeout)??;
+    on_head(response.status().as_u16());
+    read_response(response, max_body_bytes, Some(silence)).await
+}
+
 async fn get_inner(
     url: &str,
     headers: &[(&str, &str)],
     max_body_bytes: usize,
     allow_plaintext: bool,
 ) -> Result<WasiHttpResponse, WasiHttpError> {
+    let response = send(url, headers, allow_plaintext).await?;
+    read_response(response, max_body_bytes, None).await
+}
+
+async fn send(
+    url: &str,
+    headers: &[(&str, &str)],
+    allow_plaintext: bool,
+) -> Result<hyper::Response<Incoming>, WasiHttpError> {
     let uri: hyper::Uri = url
         .parse()
         .map_err(|_| WasiHttpError::InvalidUrl(url.to_string()))?;
@@ -168,7 +197,6 @@ async fn get_inner(
             &host_header,
             path_and_query,
             headers,
-            max_body_bytes,
         )
         .await
     } else {
@@ -177,7 +205,6 @@ async fn get_inner(
             &host_header,
             path_and_query,
             headers,
-            max_body_bytes,
         )
         .await
     }
@@ -188,8 +215,7 @@ async fn request_over<I>(
     host_header: &str,
     path_and_query: String,
     headers: &[(&str, &str)],
-    max_body_bytes: usize,
-) -> Result<WasiHttpResponse, WasiHttpError>
+) -> Result<hyper::Response<Incoming>, WasiHttpError>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -218,13 +244,20 @@ where
         .body(http_body_util::Empty::<bytes::Bytes>::new())
         .map_err(|err| WasiHttpError::Http(err.to_string()))?;
 
-    let response = sender
+    sender
         .send_request(request)
         .await
-        .map_err(|err| WasiHttpError::Http(err.to_string()))?;
+        .map_err(|err| WasiHttpError::Http(err.to_string()))
+}
+
+async fn read_response(
+    response: hyper::Response<Incoming>,
+    max_body_bytes: usize,
+    silence: Option<Duration>,
+) -> Result<WasiHttpResponse, WasiHttpError> {
     let status = response.status().as_u16();
     let response_headers = response.headers().clone();
-    let body = read_body_limited(response.into_body(), max_body_bytes).await?;
+    let body = read_body_limited(response.into_body(), max_body_bytes, silence).await?;
 
     Ok(WasiHttpResponse {
         status,
@@ -236,9 +269,17 @@ where
 async fn read_body_limited(
     mut body: Incoming,
     max_bytes: usize,
+    silence: Option<Duration>,
 ) -> Result<Vec<u8>, WasiHttpError> {
     let mut collected = Vec::new();
-    while let Some(frame) = body.frame().await {
+    loop {
+        let next = match silence {
+            Some(silence) => tokio::time::timeout(silence, body.frame())
+                .await
+                .map_err(|_| WasiHttpError::Timeout)?,
+            None => body.frame().await,
+        };
+        let Some(frame) = next else { break };
         let frame = frame.map_err(|err| WasiHttpError::Http(err.to_string()))?;
         if let Some(chunk) = frame.data_ref() {
             if collected.len().saturating_add(chunk.len()) > max_bytes {

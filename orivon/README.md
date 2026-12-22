@@ -311,8 +311,9 @@ opaque key of 1 to 128 characters of `[A-Za-z0-9_-]`; anything else, or two of t
 ## Providers and routing
 
 An HTTP provider is read with `GET <provider>/ipfs/<cid>?format=raw` and `Accept: application/vnd.ipld.raw`:
-no redirects (a 3xx is a failure), a 2 MiB body limit, a 20 s timeout, the bytes checked against the CID
-before they are stored, and a failing provider is marked bad for a while. `http://` providers (an IP and
+no redirects (a 3xx is a failure), a 2 MiB body limit, the bytes checked against the CID before they are
+stored. A provider is given up after 20 s with no headers or no further byte, or 120 s in all. One that
+sends wrong bytes is not asked again for ten minutes; one that fails to answer is set aside for seconds. `http://` providers (an IP and
 port in the provider record) are read in plaintext; the CID check is what makes that safe.
 
 The light DHT walks the Amino DHT from six bootstrap peers on a swarm of its own, built for the one

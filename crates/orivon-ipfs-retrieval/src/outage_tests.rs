@@ -268,3 +268,87 @@ async fn set_aside_rows_an_older_build_stored_block_nobody() {
 
     assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
 }
+
+/// Sends the headers, then the block in pieces `gap` apart.
+async fn serve_slowly(data: &'static [u8], pieces: usize, gap: Duration) -> Server {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicU64::new(0));
+    let counted = requests.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let counted = counted.clone();
+            tokio::spawn(async move {
+                let mut request = vec![0u8; 4096];
+                if stream.read(&mut request).await.is_err() {
+                    return;
+                }
+                counted.fetch_add(1, Ordering::SeqCst);
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    data.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                for piece in data.chunks(data.len().div_ceil(pieces)) {
+                    tokio::time::sleep(gap).await;
+                    if stream.write_all(piece).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    Server {
+        addr,
+        requests,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn a_block_that_keeps_arriving_is_not_cut_off() {
+    let server = serve_slowly(FIRST, 5, Duration::from_secs(5)).await;
+    let retriever = knowing(memory(), &[&server]);
+
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_caller_that_goes_away_leaves_the_transfer_to_the_next_one() {
+    let server = serve_slowly(FIRST, 4, Duration::from_secs(1)).await;
+    let retriever = knowing(memory(), &[&server]);
+    let gone = tokio::time::timeout(Duration::from_secs(2), fetch(&retriever, FIRST)).await;
+    assert!(gone.is_err());
+    let started = Instant::now();
+
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn the_wasi_client_waits_out_a_slow_body_and_drops_a_silent_one() {
+    let slow = serve_slowly(FIRST, 4, Duration::from_millis(400)).await;
+    let silence = Duration::from_millis(900);
+    let get = |server: &Server| {
+        let url = format!("http://{}/", server.addr);
+        async move {
+            orivon_ipfs_namesys::wasi_http::get_allow_plaintext_while_moving(
+                &url,
+                &[],
+                silence,
+                1024,
+                |_| {},
+            )
+            .await
+        }
+    };
+    assert_eq!(get(&slow).await.unwrap().body, FIRST);
+
+    let silent = serve_slowly(FIRST, 1, Duration::from_secs(5)).await;
+    assert!(matches!(
+        get(&silent).await,
+        Err(orivon_ipfs_namesys::wasi_http::WasiHttpError::Timeout)
+    ));
+}
