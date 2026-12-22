@@ -16,7 +16,7 @@
 // makes bootstrap-peer DNS work for libp2p-dns.
 
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -119,11 +119,24 @@ pub async fn get_allow_plaintext_while_moving(
     max_body_bytes: usize,
     on_head: impl FnOnce(u16),
 ) -> Result<WasiHttpResponse, WasiHttpError> {
+    let asked = Instant::now();
     let response = tokio::time::timeout(silence, send(url, headers, true))
         .await
         .map_err(|_| WasiHttpError::Timeout)??;
+    let head = asked.elapsed();
     on_head(response.status().as_u16());
-    read_response(response, max_body_bytes, Some(silence)).await
+    let mut longest_gap = Duration::ZERO;
+    let read = read_response(response, max_body_bytes, Some((silence, &mut longest_gap))).await;
+    // How close a transfer came to being given up for silence.
+    tracing::debug!(
+        phase = "http_transfer",
+        url,
+        ok = read.is_ok(),
+        head_ms = head.as_millis(),
+        longest_gap_ms = longest_gap.as_millis(),
+        elapsed_ms = asked.elapsed().as_millis()
+    );
+    read
 }
 
 async fn get_inner(
@@ -135,6 +148,9 @@ async fn get_inner(
     let response = send(url, headers, allow_plaintext).await?;
     read_response(response, max_body_bytes, None).await
 }
+
+/// The silence a body may keep, and the longest it kept.
+type Silence<'a> = Option<(Duration, &'a mut Duration)>;
 
 async fn send(
     url: &str,
@@ -253,7 +269,7 @@ where
 async fn read_response(
     response: hyper::Response<Incoming>,
     max_body_bytes: usize,
-    silence: Option<Duration>,
+    silence: Silence<'_>,
 ) -> Result<WasiHttpResponse, WasiHttpError> {
     let status = response.status().as_u16();
     let response_headers = response.headers().clone();
@@ -269,14 +285,17 @@ async fn read_response(
 async fn read_body_limited(
     mut body: Incoming,
     max_bytes: usize,
-    silence: Option<Duration>,
+    mut silence: Silence<'_>,
 ) -> Result<Vec<u8>, WasiHttpError> {
     let mut collected = Vec::new();
     loop {
-        let next = match silence {
-            Some(silence) => tokio::time::timeout(silence, body.frame())
-                .await
-                .map_err(|_| WasiHttpError::Timeout)?,
+        let next = match silence.as_mut() {
+            Some((allowed, longest)) => {
+                let waited = Instant::now();
+                let next = tokio::time::timeout(*allowed, body.frame()).await;
+                **longest = (**longest).max(waited.elapsed());
+                next.map_err(|_| WasiHttpError::Timeout)?
+            }
             None => body.frame().await,
         };
         let Some(frame) = next else { break };
