@@ -20,6 +20,11 @@ const MAX_NAME_CACHE_RECORDS: i64 = 128;
 /// Bumped whenever the layout of the cached rows changes. A database with
 /// another version is only a cache: its tables are dropped and recreated.
 const SCHEMA_VERSION: &str = "2";
+/// The longest a provider list is kept, and the longest the answer that there
+/// is none. A row that expires further ahead than this was written by a clock
+/// that has since been set back, and counts as expired.
+pub const PROVIDER_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
+pub const PROVIDER_NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_PARTITION_KEY_LEN: usize = 128;
 
 /// Whose blocks a store handle reads and writes. Every block row is keyed by
@@ -197,11 +202,8 @@ impl SqliteBlockStore {
             );
             CREATE INDEX IF NOT EXISTS blocks_last_accessed
                 ON blocks(last_accessed_at);
-            CREATE TABLE IF NOT EXISTS bad_providers (
-                peer_or_url TEXT PRIMARY KEY NOT NULL,
-                reason TEXT NOT NULL,
-                expires_at INTEGER NOT NULL
-            );
+            -- Set-asides are kept in memory; an older build's rows are dropped.
+            DROP TABLE IF EXISTS bad_providers;
             CREATE TABLE IF NOT EXISTS provider_cache (
                 cid BLOB PRIMARY KEY NOT NULL,
                 providers_json TEXT NOT NULL,
@@ -374,7 +376,8 @@ impl SqliteBlockStore {
         providers: &[CachedProviderRecord],
         ttl: Duration,
     ) -> Result<()> {
-        let expires_at = now_secs().saturating_add(ttl.as_secs());
+        let kept = ttl.min(provider_cache_longest(providers));
+        let expires_at = now_secs().saturating_add(kept.as_secs());
         let providers_json = serde_json::to_string(providers)?;
         self.conn.lock().execute(
             r#"
@@ -404,14 +407,17 @@ impl SqliteBlockStore {
         let Some((providers_json, expires_at)) = row else {
             return Ok(None);
         };
-        if expires_at <= now_secs() as i64 {
+        let providers: Vec<CachedProviderRecord> = serde_json::from_str(&providers_json)?;
+        let now = now_secs() as i64;
+        let latest = now.saturating_add(provider_cache_longest(&providers).as_secs() as i64);
+        if expires_at <= now || expires_at > latest {
             self.conn.lock().execute(
                 "DELETE FROM provider_cache WHERE cid = ?1",
                 params![provider_cache_key(cid)],
             )?;
             return Ok(None);
         }
-        Ok(Some(serde_json::from_str(&providers_json)?))
+        Ok(Some(providers))
     }
 
     pub fn put_name_record(&self, name: &str, resolved_target: &str, ttl: Duration) -> Result<()> {
@@ -440,60 +446,31 @@ impl SqliteBlockStore {
             .conn
             .lock()
             .query_row(
-                "SELECT resolved_target, expires_at FROM name_cache WHERE name = ?1",
+                "SELECT resolved_target, expires_at, updated_at FROM name_cache WHERE name = ?1",
                 params![name],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                },
             )
             .optional()?;
 
-        let Some((resolved_target, expires_at)) = row else {
+        let Some((resolved_target, expires_at, updated_at)) = row else {
             return Ok(None);
         };
-        if expires_at <= now_secs() as i64 {
+        // A row written later than now is from a clock since set back, and
+        // would outlive its own lifetime.
+        let now = now_secs() as i64;
+        if expires_at <= now || updated_at > now {
             self.conn
                 .lock()
                 .execute("DELETE FROM name_cache WHERE name = ?1", params![name])?;
             return Ok(None);
         }
         Ok(Some(resolved_target))
-    }
-
-    pub fn mark_bad_provider(&self, peer_or_url: &str, reason: &str, ttl: Duration) -> Result<()> {
-        let expires_at = now_secs().saturating_add(ttl.as_secs());
-        self.conn.lock().execute(
-            r#"
-            INSERT INTO bad_providers(peer_or_url, reason, expires_at)
-            VALUES (?1, ?2, ?3)
-            ON CONFLICT(peer_or_url) DO UPDATE SET
-                reason = excluded.reason,
-                expires_at = excluded.expires_at
-            "#,
-            params![peer_or_url, reason, expires_at as i64],
-        )?;
-        Ok(())
-    }
-
-    pub fn is_bad_provider(&self, peer_or_url: &str) -> Result<bool> {
-        let expires_at = self
-            .conn
-            .lock()
-            .query_row(
-                "SELECT expires_at FROM bad_providers WHERE peer_or_url = ?1",
-                params![peer_or_url],
-                |row| row.get::<_, i64>(0),
-            )
-            .optional()?;
-        let Some(expires_at) = expires_at else {
-            return Ok(false);
-        };
-        if expires_at <= now_secs() as i64 {
-            self.conn.lock().execute(
-                "DELETE FROM bad_providers WHERE peer_or_url = ?1",
-                params![peer_or_url],
-            )?;
-            return Ok(false);
-        }
-        Ok(true)
     }
 
     pub fn total_bytes(&self) -> Result<u64> {
@@ -519,7 +496,6 @@ impl SqliteBlockStore {
     pub fn clear(&self) -> Result<()> {
         self.conn.lock().execute("DELETE FROM blocks", [])?;
         self.conn.lock().execute("DELETE FROM provider_cache", [])?;
-        self.conn.lock().execute("DELETE FROM bad_providers", [])?;
         self.conn.lock().execute("DELETE FROM name_cache", [])?;
         self.hot.lock().clear();
         Ok(())
@@ -527,7 +503,6 @@ impl SqliteBlockStore {
 
     pub fn clear_provider_metadata(&self) -> Result<()> {
         self.conn.lock().execute("DELETE FROM provider_cache", [])?;
-        self.conn.lock().execute("DELETE FROM bad_providers", [])?;
         self.conn.lock().execute("DELETE FROM name_cache", [])?;
         Ok(())
     }
@@ -656,6 +631,14 @@ impl BlockProvider for SqliteBlockStore {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+}
+
+fn provider_cache_longest(providers: &[CachedProviderRecord]) -> Duration {
+    if providers.is_empty() {
+        PROVIDER_NEGATIVE_CACHE_TTL
+    } else {
+        PROVIDER_CACHE_TTL
     }
 }
 
@@ -1432,17 +1415,52 @@ mod tests {
     }
 
     #[test]
-    fn tracks_bad_providers_until_ttl_expires() {
-        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
-        store
-            .mark_bad_provider("peer", "timeout", Duration::from_secs(60))
+    fn opens_a_store_with_an_older_builds_set_aside_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("store.db");
+        drop(SqliteBlockStore::open(&path, 1024 * 1024).unwrap());
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE bad_providers (
+                     peer_or_url TEXT PRIMARY KEY NOT NULL,
+                     reason TEXT NOT NULL,
+                     expires_at INTEGER NOT NULL
+                 );
+                 INSERT INTO bad_providers VALUES ('peer', 'timeout', 9999999999);",
+            )
             .unwrap();
-        assert!(store.is_bad_provider("peer").unwrap());
 
+        let store = SqliteBlockStore::open(&path, 1024 * 1024).unwrap();
+
+        assert_eq!(store.block_count().unwrap(), 0);
+    }
+
+    #[test]
+    fn cache_rows_from_a_clock_since_set_back_are_expired() {
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let cid = cid_from_data(CODEC_RAW, b"written ten days ahead");
+        let ahead = now_secs() as i64 + 10 * 24 * 60 * 60;
         store
-            .mark_bad_provider("peer", "timeout", Duration::ZERO)
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO provider_cache VALUES (?1, '[]', ?2)",
+                params![provider_cache_key(&cid), ahead + 30],
+            )
             .unwrap();
-        assert!(!store.is_bad_provider("peer").unwrap());
+        store
+            .conn
+            .lock()
+            .execute(
+                "INSERT INTO name_cache(name, resolved_target, expires_at, updated_at)
+                 VALUES ('example.test', '/ipfs/old', ?1, ?2)",
+                params![ahead + 60, ahead],
+            )
+            .unwrap();
+
+        assert_eq!(store.get_provider_records(&cid).unwrap(), None);
+        assert_eq!(store.get_name_record("example.test").unwrap(), None);
     }
 
     #[test]
@@ -1460,14 +1478,10 @@ mod tests {
                 Duration::from_secs(60),
             )
             .unwrap();
-        store
-            .mark_bad_provider("peer", "timeout", Duration::from_secs(60))
-            .unwrap();
 
         store.clear_provider_metadata().unwrap();
 
         assert!(store.get(&cid).unwrap().is_some());
         assert_eq!(store.get_provider_records(&cid).unwrap(), None);
-        assert!(!store.is_bad_provider("peer").unwrap());
     }
 }

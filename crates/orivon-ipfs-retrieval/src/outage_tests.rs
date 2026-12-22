@@ -1,0 +1,270 @@
+//! What a server's failure costs the requests that follow it.
+
+use super::*;
+use orivon_ipfs_core::{cid_from_data, CODEC_RAW};
+use std::sync::atomic::AtomicBool;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+const FIRST: &[u8] = b"first block of the site";
+const SECOND: &[u8] = b"second block of the site";
+
+enum Answer {
+    Hang,
+    Drop,
+    Status(u16, &'static str),
+    Body(Vec<u8>),
+}
+
+struct Server {
+    addr: std::net::SocketAddr,
+    requests: Arc<AtomicU64>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// `answer` gets the request line and how many requests came before it.
+async fn serve(answer: impl Fn(&str, u64) -> Answer + Send + Sync + 'static) -> Server {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let requests = Arc::new(AtomicU64::new(0));
+    let counted = requests.clone();
+    let answer = Arc::new(answer);
+    let task = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let (answer, counted) = (answer.clone(), counted.clone());
+            tokio::spawn(async move {
+                let mut request = vec![0u8; 4096];
+                let Ok(read) = stream.read(&mut request).await else {
+                    return;
+                };
+                let request = String::from_utf8_lossy(&request[..read]).into_owned();
+                let line = request.lines().next().unwrap_or_default();
+                let (status, header, body) =
+                    match answer(line, counted.fetch_add(1, Ordering::SeqCst)) {
+                        Answer::Hang => return tokio::time::sleep(Duration::from_secs(60)).await,
+                        Answer::Drop => return,
+                        Answer::Status(status, header) => (status, header, Vec::new()),
+                        Answer::Body(body) => (200, "", body),
+                    };
+                let head = format!(
+                    "HTTP/1.1 {status} X\r\n{header}content-length: {}\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&body).await;
+            });
+        }
+    });
+    Server {
+        addr,
+        requests,
+        task,
+    }
+}
+
+fn block_asked_for(line: &str) -> Answer {
+    for data in [FIRST, SECOND] {
+        if line.contains(&cid_from_data(CODEC_RAW, data).to_string()) {
+            return Answer::Body(data.to_vec());
+        }
+    }
+    Answer::Status(404, "")
+}
+
+fn retriever(store: SqliteBlockStore) -> HttpRetriever {
+    HttpRetriever::new(
+        orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+        store,
+    )
+}
+
+/// A retriever whose lookup cache already names `servers` for both blocks.
+fn knowing(store: SqliteBlockStore, servers: &[&Server]) -> HttpRetriever {
+    let records: Vec<_> = servers
+        .iter()
+        .map(|server| CachedProviderRecord {
+            id: None,
+            addrs: vec![format!(
+                "/ip4/{}/tcp/{}/http",
+                server.addr.ip(),
+                server.addr.port()
+            )],
+        })
+        .collect();
+    for data in [FIRST, SECOND] {
+        store
+            .put_provider_records(
+                &cid_from_data(CODEC_RAW, data),
+                &records,
+                Duration::from_secs(60),
+            )
+            .unwrap();
+    }
+    retriever(store)
+}
+
+fn memory() -> SqliteBlockStore {
+    SqliteBlockStore::in_memory(1024 * 1024).unwrap()
+}
+
+async fn fetch(retriever: &HttpRetriever, data: &[u8]) -> Result<Block> {
+    retriever.fetch_block(&cid_from_data(CODEC_RAW, data)).await
+}
+
+#[tokio::test]
+async fn resets_then_an_answer_from_the_only_server_cost_one_request_nothing() {
+    let server = serve(|line, before| match before {
+        0 | 1 => Answer::Drop,
+        _ => block_asked_for(line),
+    })
+    .await;
+    let retriever = knowing(memory(), &[&server]);
+
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+    assert_eq!(fetch(&retriever, SECOND).await.unwrap().data(), SECOND);
+}
+
+#[tokio::test]
+async fn an_only_server_down_for_five_seconds_is_waited_out() {
+    let started = Instant::now();
+    let server = serve(move |line, _| {
+        if started.elapsed() < Duration::from_secs(5) {
+            Answer::Drop
+        } else {
+            block_asked_for(line)
+        }
+    })
+    .await;
+    let retriever = knowing(memory(), &[&server]);
+
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+    assert!(started.elapsed() < Duration::from_secs(12));
+}
+
+#[tokio::test]
+async fn an_only_server_that_stays_down_is_given_up_within_the_window() {
+    let server = serve(|_, _| Answer::Status(502, "")).await;
+    let retriever = knowing(memory(), &[&server]);
+    let started = Instant::now();
+
+    assert!(fetch(&retriever, FIRST).await.is_err());
+    assert!(started.elapsed() > Duration::from_secs(20));
+    assert!(started.elapsed() < Duration::from_secs(32));
+}
+
+#[tokio::test]
+async fn a_server_that_hangs_is_cut_off_before_a_callers_45_seconds() {
+    let server = serve(|_, _| Answer::Hang).await;
+    let retriever = knowing(memory(), &[&server]);
+    let started = Instant::now();
+
+    assert!(fetch(&retriever, FIRST).await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(42));
+}
+
+#[tokio::test]
+async fn when_every_server_is_set_aside_they_are_asked_anyway() {
+    let down = Arc::new(AtomicBool::new(true));
+    let answer = |down: Arc<AtomicBool>| {
+        move |line: &str, _| {
+            if down.load(Ordering::SeqCst) {
+                Answer::Drop
+            } else {
+                block_asked_for(line)
+            }
+        }
+    };
+    let first = serve(answer(down.clone())).await;
+    let second = serve(answer(down.clone())).await;
+    let retriever = knowing(memory(), &[&first, &second]);
+    let cid = cid_from_data(CODEC_RAW, SECOND);
+    let providers = retriever.cached_providers(&cid).unwrap().unwrap();
+    assert!(retriever
+        .fetch_from_providers(&cid, &providers)
+        .await
+        .is_err());
+    down.store(false, Ordering::SeqCst);
+
+    let block = retriever.fetch_from_providers(&cid, &providers).await;
+
+    assert_eq!(block.unwrap().data(), SECOND);
+}
+
+#[tokio::test]
+async fn a_server_that_sent_wrong_bytes_is_never_asked_again() {
+    let server = serve(|_, _| Answer::Body(b"not the block".to_vec())).await;
+    let retriever = knowing(memory(), &[&server]);
+    let started = Instant::now();
+
+    assert!(fetch(&retriever, FIRST).await.is_err());
+    assert!(fetch(&retriever, SECOND).await.is_err());
+    assert_eq!(server.requests.load(Ordering::SeqCst), 1);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn a_missing_block_says_nothing_about_the_servers_others() {
+    let server = serve(|line, _| {
+        if line.contains(&cid_from_data(CODEC_RAW, FIRST).to_string()) {
+            Answer::Status(404, "")
+        } else {
+            block_asked_for(line)
+        }
+    })
+    .await;
+    let retriever = knowing(memory(), &[&server]);
+    let started = Instant::now();
+
+    assert!(fetch(&retriever, FIRST).await.is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(fetch(&retriever, SECOND).await.unwrap().data(), SECOND);
+}
+
+#[tokio::test]
+async fn retry_after_is_waited_for() {
+    let server = serve(|line, before| match before {
+        0 => Answer::Status(429, "retry-after: 3\r\n"),
+        _ => block_asked_for(line),
+    })
+    .await;
+    let retriever = knowing(memory(), &[&server]);
+    let started = Instant::now();
+
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert_eq!(server.requests.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn set_aside_rows_an_older_build_stored_block_nobody() {
+    let server = serve(|line, _| block_asked_for(line)).await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    drop(SqliteBlockStore::open(&path, 1024 * 1024).unwrap());
+    let old = rusqlite::Connection::open(&path).unwrap();
+    old.execute_batch(
+        "CREATE TABLE IF NOT EXISTS bad_providers (
+             peer_or_url TEXT PRIMARY KEY NOT NULL,
+             reason TEXT NOT NULL,
+             expires_at INTEGER NOT NULL
+         );",
+    )
+    .unwrap();
+    old.execute(
+        "INSERT INTO bad_providers VALUES (?1, 'timeout', 9999999999)",
+        [format!("http://{}/", server.addr)],
+    )
+    .unwrap();
+    drop(old);
+    let retriever = knowing(
+        SqliteBlockStore::open(&path, 1024 * 1024).unwrap(),
+        &[&server],
+    );
+
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+}

@@ -2602,6 +2602,7 @@ dependencies = [
  "orivon-ipfs-store",
  "prost",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",

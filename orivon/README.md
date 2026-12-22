@@ -301,7 +301,7 @@ opaque key of 1 to 128 characters of `[A-Za-z0-9_-]`; anything else, or two of t
 - Without the header the block is fetched and served, and nothing is read from or kept in the store.
   Such requests never share an in-flight fetch either.
 - Shared across partitions, on purpose and short-lived: the provider cache (5 minutes, 30 seconds
-  for "none found"), the bad-provider list, the warm peers, and the connections. A caller that wants
+  for "none found"), the set-aside servers and peers (in memory only), the warm peers, and the connections. A caller that wants
   those unobservable has to account for them.
 - `blocks.db` carries a schema version in its `metadata` table. A database with another version is
   dropped and recreated; it is only a cache.
