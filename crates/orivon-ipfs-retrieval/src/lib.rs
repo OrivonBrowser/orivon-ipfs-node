@@ -3592,6 +3592,7 @@ impl HttpRetriever {
                                 RetrievalError::HttpRetryLater { .. }
                                     | RetrievalError::HttpClient(
                                         orivon_ipfs_namesys::wasi_http::WasiHttpError::TooSlow
+                                            | orivon_ipfs_namesys::wasi_http::WasiHttpError::Certificate(_)
                                     )
                             );
                             if pending.is_empty() && !hedge_fired && at_once {
@@ -3807,6 +3808,13 @@ impl HttpRetriever {
                 let ask_again_at = self.set_aside.failed(base.as_str(), asked_at, retry_after);
                 tracing::info!(phase = "provider_set_aside", provider = %base, wrong_bytes = false);
                 note_passing_failure(ask_again_at);
+            }
+            // Where this computer's traffic is inspected every server is refused
+            // alike, so this never grows into the set-aside of a server that is down.
+            HttpProviderFailure::CertificateRefused => {
+                tracing::info!(phase = "provider_certificate_refused", provider = %base);
+                self.set_aside.rest(base.as_str(), CERTIFICATE_REST);
+                note_passing_failure(Instant::now() + CERTIFICATE_REST);
             }
             HttpProviderFailure::NotTheServers => {}
         }
@@ -6738,12 +6746,17 @@ fn retry_later(status: u16, retry_after: Option<&str>) -> Option<RetrievalError>
     Some(RetrievalError::HttpRetryLater { status, after })
 }
 
+/// How long a server with a refused certificate is passed over while there is another to ask.
+const CERTIFICATE_REST: Duration = Duration::from_secs(5);
+
 /// What one failed ask says about the server.
 #[derive(Debug, PartialEq, Eq)]
 enum HttpProviderFailure {
     /// It sent bytes that are not the block, or more than a block can be.
     WrongBytes,
     MayPass { retry_after: Option<Duration> },
+    /// It answered with a certificate that is not accepted: not a server that is down.
+    CertificateRefused,
     /// Only this block is missing there, or the failure is on this side.
     NotTheServers,
 }
@@ -6763,6 +6776,15 @@ impl HttpProviderFailure {
                 Self::NotTheServers
             }
             RetrievalError::HttpStatus(status) if block_only(*status) => Self::NotTheServers,
+            RetrievalError::HttpClient(
+                orivon_ipfs_namesys::wasi_http::WasiHttpError::Certificate(_),
+            ) => Self::CertificateRefused,
+            #[cfg(not(target_os = "wasi"))]
+            RetrievalError::Http(err)
+                if orivon_ipfs_namesys::extra_roots::is_certificate_refusal(err) =>
+            {
+                Self::CertificateRefused
+            }
             #[cfg(not(target_os = "wasi"))]
             RetrievalError::Http(err)
                 if err.status().is_some_and(|status| block_only(status.as_u16())) =>
@@ -9697,12 +9719,33 @@ fn cloudflare_websocket_transport(
         libp2p::dns::ResolverOpts::default(),
     );
     let security = noise::Config::new(keypair)?;
-    Ok(websocket::Config::new(dns_tcp)
+    Ok(trusting_websocket(dns_tcp)?
         .upgrade(upgrade::Version::V1Lazy)
         .authenticate(security)
         .multiplex(yamux::Config::default())
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)))
         .boxed())
+}
+
+/// A websocket transport whose `wss` dials trust the extra roots too.
+#[cfg(not(target_os = "wasi"))]
+fn trusting_websocket<T>(
+    transport: T,
+) -> std::result::Result<websocket::Config<T>, Box<dyn std::error::Error + Send + Sync>>
+where
+    T: libp2p::Transport + Send + Unpin + 'static,
+    T::Output: futures::AsyncRead + futures::AsyncWrite + Send + Unpin + 'static,
+    T::Error: Send + 'static,
+    T::Dial: Send + 'static,
+    T::ListenerUpgrade: Send + 'static,
+{
+    let mut tls = websocket::tls::Config::builder();
+    for root in orivon_ipfs_namesys::extra_roots::certificates().iter() {
+        tls.add_trust(&websocket::tls::Certificate::new(root.to_vec()))?;
+    }
+    let mut config = websocket::Config::new(transport);
+    config.set_tls_config(tls.finish());
+    Ok(config)
 }
 
 #[derive(Default)]
@@ -12019,7 +12062,7 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
 
 #[cfg(not(target_os = "wasi"))]
 fn timeout_http_client(connect_timeout: Duration) -> HttpClient {
-    reqwest::Client::builder()
+    orivon_ipfs_namesys::extra_roots::reqwest_builder()
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none())
         .build()
@@ -19987,5 +20030,91 @@ mod bitswap_tests {
                 bitswap_blocks: 0,
             }
         );
+    }
+
+    /// Alone in installing extra roots in this crate's tests: it changes what every client built after it trusts.
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn the_provider_and_websocket_clients_trust_a_root_from_the_extra_roots_file() {
+        use libp2p::{Multiaddr, Transport};
+        use std::pin::Pin;
+
+        let server = orivon_ipfs_namesys::test_tls::TestServer::start().await;
+        let url = server.url("/");
+        let wait = Duration::from_secs(10);
+
+        let system_dns = || {
+            libp2p::dns::tokio::Transport::system(tcp::tokio::Transport::new(
+                tcp::Config::default(),
+            ))
+            .unwrap()
+        };
+        let mut listening = websocket::Config::new(system_dns());
+        listening.set_tls_config(
+            websocket::tls::Config::new(
+                websocket::tls::PrivateKey::new(server.key.clone()),
+                [websocket::tls::Certificate::new(server.certificate.to_vec())],
+            )
+            .unwrap(),
+        );
+        listening
+            .listen_on(
+                libp2p::core::transport::ListenerId::next(),
+                "/ip4/127.0.0.1/tcp/0/tls/ws".parse().unwrap(),
+            )
+            .unwrap();
+        let port = loop {
+            let event =
+                futures::future::poll_fn(|cx| Pin::new(&mut listening).poll(cx)).await;
+            if let libp2p::core::transport::TransportEvent::NewAddress { listen_addr, .. } = event {
+                break listen_addr
+                    .iter()
+                    .find_map(|part| match part {
+                        libp2p::multiaddr::Protocol::Tcp(port) => Some(port),
+                        _ => None,
+                    })
+                    .unwrap();
+            }
+        };
+        tokio::spawn(async move {
+            loop {
+                let event =
+                    futures::future::poll_fn(|cx| Pin::new(&mut listening).poll(cx)).await;
+                if let libp2p::core::transport::TransportEvent::Incoming { upgrade, .. } = event {
+                    tokio::spawn(upgrade);
+                }
+            }
+        });
+        let address: Multiaddr = format!("/dns4/localhost/tcp/{port}/tls/ws").parse().unwrap();
+        let dial = || async {
+            let options = libp2p::core::transport::DialOpts {
+                role: libp2p::core::Endpoint::Dialer,
+                port_use: libp2p::core::transport::PortUse::New,
+            };
+            trusting_websocket(system_dns())
+                .unwrap()
+                .dial(address.clone(), options)
+                .unwrap()
+                .await
+                .map(drop)
+                .map_err(|err| format!("{err:?}"))
+        };
+
+        let err = timeout_http_client(wait).get(&url).send().await.unwrap_err();
+        assert!(orivon_ipfs_namesys::extra_roots::is_certificate_refusal(&err), "{err:?}");
+        assert_eq!(
+            HttpProviderFailure::of(&RetrievalError::Http(err)),
+            HttpProviderFailure::CertificateRefused
+        );
+        let refused = dial().await.unwrap_err();
+        assert!(refused.contains("UnknownIssuer"), "{refused}");
+
+        let file = std::env::temp_dir().join(format!("retrieval-roots-{}.pem", std::process::id()));
+        std::fs::write(&file, &server.ca_pem).unwrap();
+        orivon_ipfs_namesys::extra_roots::install_from(&file);
+        let response = timeout_http_client(wait).get(&url).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        dial().await.unwrap();
+        std::fs::remove_file(&file).unwrap();
     }
 }

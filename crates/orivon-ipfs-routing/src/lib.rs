@@ -2118,7 +2118,7 @@ fn http_url_from_multiaddr(addr: &str) -> Result<Option<Url>> {
 
 #[cfg(not(target_os = "wasi"))]
 fn lookup_http_client(silence: Duration, ceiling: Duration) -> HttpClient {
-    reqwest::Client::builder()
+    orivon_ipfs_namesys::extra_roots::reqwest_builder()
         .connect_timeout(silence)
         .read_timeout(silence)
         .timeout(ceiling)
@@ -3585,5 +3585,23 @@ mod tests {
     #[repr(i32)]
     enum TestValidityType {
         Eol = 0,
+    }
+
+    /// Alone in installing extra roots in this crate's tests: it changes what every client built after it trusts.
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn the_lookup_client_trusts_a_root_from_the_extra_roots_file() {
+        let server = orivon_ipfs_namesys::test_tls::TestServer::start().await;
+        let url = server.url("/");
+        let wait = Duration::from_secs(10);
+        let err = lookup_http_client(wait, wait).get(&url).send().await.unwrap_err();
+        assert!(orivon_ipfs_namesys::extra_roots::is_certificate_refusal(&err), "{err:?}");
+
+        let file = std::env::temp_dir().join(format!("routing-roots-{}.pem", std::process::id()));
+        std::fs::write(&file, &server.ca_pem).unwrap();
+        orivon_ipfs_namesys::extra_roots::install_from(&file);
+        let response = lookup_http_client(wait, wait).get(&url).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        std::fs::remove_file(&file).unwrap();
     }
 }

@@ -900,8 +900,18 @@ pub async fn serve_with_provider_and_name_resolver_config(
     Ok(bound)
 }
 
-async fn health() -> &'static str {
-    "ok\n"
+/// Says which extra roots are in use and how many connections were refused for their certificate.
+async fn health() -> ([(&'static str, String); 3], &'static str) {
+    let roots = orivon_ipfs_namesys::extra_roots::loaded();
+    let headers = [
+        ("x-orivon-node-extra-roots", roots.used.to_string()),
+        ("x-orivon-node-extra-roots-skipped", roots.skipped.to_string()),
+        (
+            "x-orivon-node-certificate-refusals",
+            orivon_ipfs_namesys::extra_roots::refusals().to_string(),
+        ),
+    ];
+    (headers, "ok\n")
 }
 
 async fn ipfs_get(

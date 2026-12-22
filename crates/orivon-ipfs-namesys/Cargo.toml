@@ -34,6 +34,8 @@ tokio-rustls = "0.26"
 # not through rustls's crypto-provider feature.
 rustls = { version = "0.23", default-features = false, features = ["ring", "tls12", "std", "logging"] }
 webpki-roots = "1"
+# The local HTTPS server of the tests (src/test_tls.rs).
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"], optional = true }
 tokio.workspace = true
 bytes.workspace = true
 
@@ -48,5 +50,9 @@ reqwest.workspace = true
 [target.'cfg(target_os = "wasi")'.dependencies]
 serde_json.workspace = true
 
+[features]
+test-tls = ["dep:rcgen"]
+
 [dev-dependencies]
-tokio.workspace = true
+rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
+tokio = { workspace = true, features = ["io-util"] }

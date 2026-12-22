@@ -158,6 +158,12 @@ async fn main() -> Result<()> {
         args.trace_filter.as_deref(),
         args.trace_span_list,
     )?;
+    // Before any client is built. Only a node with a database has a data folder.
+    if let Some(folder) = args.db.as_deref().and_then(std::path::Path::parent) {
+        orivon_ipfs_namesys::extra_roots::install_from(
+            &folder.join(orivon_ipfs_namesys::extra_roots::FILE_NAME),
+        );
+    }
     let start_online_gateway = should_start_online_gateway(&args);
     let p2p = p2p_config(&args);
     let store = if let Some(path) = args.db {

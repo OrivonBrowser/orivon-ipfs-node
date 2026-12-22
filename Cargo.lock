@@ -2570,6 +2570,7 @@ dependencies = [
  "libp2p-identity",
  "multihash",
  "prost",
+ "rcgen",
  "reqwest",
  "rustls",
  "serde",

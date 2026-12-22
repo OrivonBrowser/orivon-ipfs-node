@@ -15,7 +15,6 @@
 // pool (see vendor/tokio in this workspace), the same mechanism that already
 // makes bootstrap-peer DNS work for libp2p-dns.
 
-use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
@@ -25,8 +24,9 @@ use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
+
+use crate::extra_roots;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WasiHttpError {
@@ -43,6 +43,9 @@ pub enum WasiHttpError {
     Connect(std::io::Error),
     #[error("tls handshake failed: {0}")]
     Tls(std::io::Error),
+    /// The server answered with a certificate that is not accepted.
+    #[error("tls certificate refused: {0}")]
+    Certificate(std::io::Error),
     #[error("http error: {0}")]
     Http(String),
     #[error("response exceeded {0} byte limit")]
@@ -222,13 +225,20 @@ async fn send(
         .map_err(WasiHttpError::Connect)?;
 
     if tls {
-        let connector = TlsConnector::from(tls_client_config());
+        let connector = TlsConnector::from(extra_roots::client_config());
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| WasiHttpError::InvalidUrl(url.to_string()))?;
         let tls_stream = connector
             .connect(server_name, tcp)
             .await
-            .map_err(WasiHttpError::Tls)?;
+            .map_err(|err| {
+                if extra_roots::is_certificate_refusal(&err) {
+                    extra_roots::note_refusal();
+                    WasiHttpError::Certificate(err)
+                } else {
+                    WasiHttpError::Tls(err)
+                }
+            })?;
         request_over(
             TokioIo::new(tls_stream),
             &host_header,
@@ -329,27 +339,6 @@ async fn read_body_limited(
         }
     }
     Ok(collected)
-}
-
-fn tls_client_config() -> Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            // Only the "ring" crypto-provider feature is enabled below (no
-            // aws-lc-rs in this dependency graph), so there is no ambiguity
-            // for rustls to resolve on its own -- but install it explicitly
-            // so a future added dependency can't introduce one and panic
-            // this call site instead of failing to compile.
-            let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            Arc::new(
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            )
-        })
-        .clone()
 }
 
 #[cfg(test)]

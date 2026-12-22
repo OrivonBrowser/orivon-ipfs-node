@@ -57,9 +57,18 @@ The HTTP client (DNS-over-HTTPS, delegated routing, an HTTP provider) is a separ
 its host names through the host's own `ip-name-lookup`, and needs that and a TCP connect to the
 server it names.
 
+## Extra trusted roots
+
+Every TLS client trusts the list compiled into the node, and the certificates of `extra-roots.pem` in the folder of the
+`--db` file, when there is one: for a computer where an antivirus or a proxy inspects HTTPS, its root written there by
+whoever starts the node. PEM blocks, read once at start, at most 4 MiB and 2000 of them; an entry that is not a
+certificate is skipped and counted. Verification is otherwise unchanged. A refused certificate is its own error, and
+an HTTP server refused for one is passed over for 5 seconds, never longer as a server that is down is.
+
 ## Requests it answers
 
-- `GET`/`HEAD /health`: `ok`.
+- `GET`/`HEAD /health`: `ok`, with `x-orivon-node-extra-roots` and `-skipped` (see Extra trusted roots) and
+  `x-orivon-node-certificate-refusals`, the connections refused for their certificate since the start.
 - `GET`/`HEAD /ipfs/<cid>?format=raw`, or `Accept: application/vnd.ipld.raw`: the block's bytes,
   verified against the CID, `content-type: application/vnd.ipld.raw`, no UnixFS decoding; a path below
   the CID answers 400. `If-None-Match` of `"<cid>.raw"` answers 304 without fetching.

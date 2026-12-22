@@ -39,6 +39,7 @@ libp2p-dns = { version = "0.44.0", features = ["tokio"] }
 orivon-ipfs-dns.workspace = true
 
 [dev-dependencies]
+orivon-ipfs-namesys = { workspace = true, features = ["test-tls"] }
 ipld-core = "0.4"
 libp2p-identity.workspace = true
 multihash.workspace = true
