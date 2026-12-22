@@ -313,8 +313,15 @@ opaque key of 1 to 128 characters of `[A-Za-z0-9_-]`; anything else, or two of t
 An HTTP provider is read with `GET <provider>/ipfs/<cid>?format=raw` and `Accept: application/vnd.ipld.raw`:
 no redirects (a 3xx is a failure), a 2 MiB body limit, the bytes checked against the CID before they are
 stored. A provider is given up after 20 s with no headers or no further byte, or 120 s in all. One that
-sends wrong bytes is not asked again for ten minutes; one that fails to answer is set aside for seconds. `http://` providers (an IP and
-port in the provider record) are read in plaintext; the CID check is what makes that safe.
+sends wrong bytes is not asked again for ten minutes; one that fails to answer is set aside for seconds.
+`http://` providers (an IP and port in the provider record) are read in plaintext; the CID check is what
+makes that safe.
+
+Two hosts are asked at once only until one sends its headers; the other is dropped there. A server is
+never asked for a block it is still being asked for. A provider lookup that did not finish is not "none
+found": it is made once more, both ending within 30 s of the request. A raw block is answered within 35 s,
+with `503` and `Retry-After: 1` when the lookup did not finish or the block is still arriving; the
+transfer goes on, and the next request for the block joins it.
 
 The light DHT walks the Amino DHT from six bootstrap peers on a swarm of its own, built for the one
 lookup and dropped after it. The walk asks ten peers at a time, holds up to 64 connections and 32
