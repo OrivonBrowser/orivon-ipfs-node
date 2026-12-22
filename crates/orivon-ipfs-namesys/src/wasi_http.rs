@@ -108,10 +108,20 @@ async fn get_with(
     }
 }
 
-/// Like `get_allow_plaintext`, limited by silence instead of by the whole
-/// transfer: the status and headers, and then each piece of the body, must
-/// arrive within `silence`. `on_head` sees the status once it is in. A caller
-/// that wants a limit on the whole puts one around this.
+/// Like `get`, limited by silence instead of by the whole transfer: the status
+/// and headers, and then each piece of the body, must arrive within `silence`.
+/// A caller that wants a limit on the whole puts one around this.
+pub async fn get_while_moving(
+    url: &str,
+    headers: &[(&str, &str)],
+    silence: Duration,
+    max_body_bytes: usize,
+) -> Result<WasiHttpResponse, WasiHttpError> {
+    while_moving(url, headers, silence, max_body_bytes, false, |_| {}).await
+}
+
+/// Like `get_while_moving`, and `http://` is accepted too, as for
+/// `get_allow_plaintext`. `on_head` sees the status once it is in.
 pub async fn get_allow_plaintext_while_moving(
     url: &str,
     headers: &[(&str, &str)],
@@ -119,8 +129,19 @@ pub async fn get_allow_plaintext_while_moving(
     max_body_bytes: usize,
     on_head: impl FnOnce(u16),
 ) -> Result<WasiHttpResponse, WasiHttpError> {
+    while_moving(url, headers, silence, max_body_bytes, true, on_head).await
+}
+
+async fn while_moving(
+    url: &str,
+    headers: &[(&str, &str)],
+    silence: Duration,
+    max_body_bytes: usize,
+    allow_plaintext: bool,
+    on_head: impl FnOnce(u16),
+) -> Result<WasiHttpResponse, WasiHttpError> {
     let asked = Instant::now();
-    let response = tokio::time::timeout(silence, send(url, headers, true))
+    let response = tokio::time::timeout(silence, send(url, headers, allow_plaintext))
         .await
         .map_err(|_| WasiHttpError::Timeout)??;
     let head = asked.elapsed();

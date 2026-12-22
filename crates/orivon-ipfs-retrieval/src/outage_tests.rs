@@ -352,3 +352,77 @@ async fn the_wasi_client_waits_out_a_slow_body_and_drops_a_silent_one() {
         Err(orivon_ipfs_namesys::wasi_http::WasiHttpError::Timeout)
     ));
 }
+
+/// A routing service that stays silent for requests arriving within
+/// `silent_for` of its start, and then answers with `body`.
+async fn router(silent_for: Duration, body: String) -> Server {
+    let started = Instant::now();
+    serve(move |_, _| {
+        if started.elapsed() < silent_for {
+            Answer::Hang
+        } else {
+            Answer::Body(body.clone().into_bytes())
+        }
+    })
+    .await
+}
+
+fn routed_by(routers: &[&Server], store: SqliteBlockStore) -> HttpRetriever {
+    HttpRetriever::new(
+        orivon_ipfs_routing::DelegatedRoutingClient::with_endpoints(
+            routers
+                .iter()
+                .map(|router| format!("http://{}/routing/v1", router.addr)),
+        ),
+        store,
+    )
+}
+
+fn names(server: &Server) -> String {
+    format!(
+        "{{\"Providers\":[{{\"Schema\":\"peer\",\"Addrs\":[\"/ip4/{}/tcp/{}/http\"]}}]}}",
+        server.addr.ip(),
+        server.addr.port()
+    )
+}
+
+fn says_nobody(err: &RetrievalError) -> bool {
+    err.to_string().contains("no HTTP-capable providers found")
+}
+
+#[tokio::test]
+async fn a_lookup_that_times_out_is_made_again_inside_the_request() {
+    let server = serve(|line, _| block_asked_for(line)).await;
+    let router = router(Duration::from_secs(2), names(&server)).await;
+    let retriever = routed_by(&[&router], memory());
+
+    assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+}
+
+#[tokio::test]
+async fn a_lookup_that_times_out_is_neither_nobody_nor_remembered() {
+    let silent = router(Duration::from_secs(120), String::new()).await;
+    let empty = router(Duration::ZERO, "{\"Providers\":[]}".into()).await;
+    let store = memory();
+    let retriever = routed_by(&[&empty, &silent], store.clone());
+
+    let err = fetch(&retriever, FIRST).await.unwrap_err();
+
+    assert!(!says_nobody(&err), "answered as nobody: {err}");
+    assert!(store
+        .get_provider_records(&cid_from_data(CODEC_RAW, FIRST))
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn a_name_nobody_hosts_is_answered_at_once() {
+    let empty = router(Duration::ZERO, "{\"Providers\":[]}".into()).await;
+    let retriever = routed_by(&[&empty], memory());
+    let started = Instant::now();
+
+    let err = fetch(&retriever, FIRST).await.unwrap_err();
+
+    assert!(says_nobody(&err), "{err}");
+    assert!(started.elapsed() < Duration::from_secs(2));
+}

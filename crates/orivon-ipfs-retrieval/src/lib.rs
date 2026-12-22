@@ -73,6 +73,9 @@ const HTTP_PROVIDER_HARD_LIMIT: Duration = Duration::from_secs(120);
 const OUTAGE_WAIT_WINDOW: Duration = Duration::from_secs(25);
 const FIRST_OUTAGE_PAUSE: Duration = Duration::from_millis(500);
 const MAX_OUTAGE_PAUSE: Duration = Duration::from_secs(3);
+/// A lookup that did not finish is made once more when the first one left time
+/// for it inside the request.
+const LOOKUP_AGAIN_WITHIN: Duration = Duration::from_secs(20);
 const HTTP_PROVIDER_RACE_WIDTH: usize = 2;
 const HTTP_PROVIDER_HEDGE_AFTER: Duration = Duration::from_millis(250);
 const SINGLE_HTTP_PROVIDER_SELF_HEDGE_AFTER: Duration = Duration::from_millis(200);
@@ -321,6 +324,8 @@ type HttpClient = ();
 pub enum RetrievalError {
     #[error("routing: {0}")]
     Routing(#[from] orivon_ipfs_routing::RoutingError),
+    #[error("the provider lookup did not finish: {0}")]
+    LookupUnfinished(String),
     #[cfg(not(target_os = "wasi"))]
     #[error("http: {0}")]
     Http(#[from] reqwest::Error),
@@ -792,18 +797,23 @@ impl HttpRetriever {
     ) -> Result<(Block, RetrievalSource)> {
         let mut pause = FIRST_OUTAGE_PAUSE;
         let mut ask = Arc::new(NetworkAsk::new(false));
+        let mut lookup_repeated = false;
         let mut result = NETWORK_ASK
-            .scope(
-                ask.clone(),
-                Box::pin(self.ask_network_for_block(cid, context.clone())),
-            )
+            .scope(ask.clone(), Box::pin(self.ask_once(cid, context.clone())))
             .await;
         loop {
             let err = match result {
                 Ok(fetched) => return Ok(fetched),
                 Err(err) => err,
             };
-            let Some(ask_again_at) = ask.ask_again_at() else {
+            let ask_again_at = if matches!(err, RetrievalError::LookupUnfinished(_)) {
+                let repeat = !lookup_repeated && started.elapsed() < LOOKUP_AGAIN_WITHIN;
+                lookup_repeated = true;
+                repeat.then(Instant::now)
+            } else {
+                ask.ask_again_at()
+            };
+            let Some(ask_again_at) = ask_again_at else {
                 return Err(err);
             };
             let wait = pause.max(ask_again_at.saturating_duration_since(Instant::now()));
@@ -824,12 +834,25 @@ impl HttpRetriever {
             }
             ask = Arc::new(NetworkAsk::new(true));
             result = NETWORK_ASK
-                .scope(
-                    ask.clone(),
-                    Box::pin(self.ask_network_for_block(cid, context.clone())),
-                )
+                .scope(ask.clone(), Box::pin(self.ask_once(cid, context.clone())))
                 .await;
         }
+    }
+
+    /// One ask of the network, naming a lookup that did not finish as such.
+    async fn ask_once(
+        &self,
+        cid: &Cid,
+        context: Option<RetrievalRequestContext>,
+    ) -> Result<(Block, RetrievalSource)> {
+        self.ask_network_for_block(cid, context)
+            .await
+            .map_err(|err| match err {
+                RetrievalError::Routing(err) if err.unfinished() => {
+                    RetrievalError::LookupUnfinished(err.to_string())
+                }
+                err => err,
+            })
     }
 
     async fn ask_network_for_block(

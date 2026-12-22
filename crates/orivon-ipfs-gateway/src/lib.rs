@@ -2743,7 +2743,9 @@ async fn fetch_raw_block(
 fn raw_block_fetch_error(err: RetrievalError) -> GatewayError {
     let message = err.to_string();
     let lowered = message.to_ascii_lowercase();
-    if matches!(
+    if lowered.contains("the provider lookup did not finish") {
+        GatewayError::LookupUnfinished(short_detail(&message))
+    } else if matches!(
         err,
         RetrievalError::NoHttpProviders | RetrievalError::NoBitswapProviders
     ) || lowered.contains("no http-capable providers found")
@@ -3733,6 +3735,7 @@ enum GatewayError {
     Busy,
     BadGateway(String),
     GatewayTimeout(String),
+    LookupUnfinished(String),
     Internal(String),
 }
 
@@ -3790,6 +3793,15 @@ fn gateway_error(err: GatewayError) -> Response {
             msg,
             None,
             None,
+        ),
+        // Retry-After, so a caller asks again soon instead of taking it for
+        // the content being nowhere.
+        GatewayError::LookupUnfinished(msg) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service Unavailable",
+            msg,
+            Some("provider_lookup_unfinished"),
+            Some("1"),
         ),
         GatewayError::Internal(msg) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -6233,6 +6245,15 @@ mod tests {
         .await;
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[test]
+    fn a_lookup_that_did_not_finish_is_retried_and_is_not_a_404() {
+        let response = gateway_error(raw_block_fetch_error(RetrievalError::LookupUnfinished(
+            "http: request timed out".into(),
+        )));
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(response.headers().get(RETRY_AFTER).unwrap(), "1");
     }
 
     #[test]
