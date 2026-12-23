@@ -22,6 +22,8 @@ const SOON: Duration = Duration::from_secs(1);
 #[derive(Debug, Default)]
 struct Table {
     ips: HashMap<String, Vec<IpAddr>>,
+    /// Before each IP address is given.
+    after: Duration,
     records: Mutex<HashMap<String, Vec<String>>>,
     asked: Mutex<Vec<String>>,
 }
@@ -30,6 +32,7 @@ struct Table {
 impl Names for Table {
     async fn addresses(&self, host: &str) -> Result<Vec<IpAddr>, String> {
         self.asked.lock().unwrap().push(host.into());
+        tokio::time::sleep(self.after).await;
         match self.ips.get(host) {
             Some(ips) => Ok(ips.clone()),
             None => future::pending().await,
@@ -246,6 +249,52 @@ async fn a_dnsaddr_gives_the_asked_peers_tcp_addresses() {
     );
 }
 
+/// This build has no transport for these, and a peer of the DHT can list as many as it likes.
+#[tokio::test]
+async fn nobody_is_asked_for_the_name_in_front_of_quic_or_a_websocket() {
+    let names = table(&[("peer.test", &["192.0.2.1"])], &[]);
+    for beyond in ["udp/4001/quic-v1", "tcp/443/wss", "tcp/4001/tls/ws"] {
+        let addr = format!("/dns4/peer.test/{beyond}{PEER}");
+
+        let refused = dial(&Network::default(), &Resolver::new(names.clone()), &addr).await;
+
+        let refused = refused.unwrap_err();
+        assert!(refused.contains("not supported"), "{beyond}: {refused}");
+    }
+    assert!(names.asked.lock().unwrap().is_empty());
+}
+
+/// Orivon's host takes over 6 s for a name where DNS-over-HTTPS is dropped.
+#[tokio::test(start_paused = true)]
+async fn a_starting_peers_name_may_take_longer_than_a_dial() {
+    let limit = Duration::from_secs(5);
+    let names = Arc::new(Table {
+        ips: HashMap::from([("slow.test".into(), vec!["192.0.2.1".parse().unwrap()])]),
+        after: Duration::from_secs(7),
+        ..Table::default()
+    });
+    let network = Network {
+        up: vec!["/ip4/192.0.2.1/"],
+        ..Network::default()
+    };
+    let starting: Multiaddr = format!("/dns4/slow.test/tcp/1{PEER}").parse().unwrap();
+    let other: Multiaddr = format!("/dns4/slow.test/tcp/1{OTHER}").parse().unwrap();
+    let resolver = Resolver::new(names).remembering([starting.clone()]);
+    let mut transport = Transport::new(network, resolver).within(limit);
+    let opts = DialOpts {
+        role: Endpoint::Dialer,
+        port_use: PortUse::Reuse,
+    };
+
+    let reached = transport.dial(starting, opts).unwrap().await;
+    let asked = tokio::time::Instant::now();
+    let given_up = transport.dial(other, opts).unwrap().await;
+
+    assert_eq!(reached.unwrap(), format!("/ip4/192.0.2.1/tcp/1{PEER}"));
+    assert!(given_up.is_err());
+    assert_eq!(asked.elapsed(), limit);
+}
+
 #[tokio::test]
 async fn names_that_point_at_each_other_end() {
     let names = table(
@@ -303,7 +352,7 @@ async fn a_starting_peers_addresses_are_used_when_its_name_is_silent_later() {
         up: vec!["/ip4/192.0.2.1/"],
         ..Network::default()
     };
-    let resolver = Resolver::new(names.clone()).remembering([&asked.parse().unwrap()]);
+    let resolver = Resolver::new(names.clone()).remembering([asked.parse().unwrap()]);
     for addr in [&asked, &provider] {
         dial(&network, &resolver, addr).await.unwrap();
     }
@@ -324,10 +373,32 @@ async fn a_starting_peers_addresses_are_used_when_its_name_is_silent_later() {
 }
 
 #[tokio::test]
+async fn what_a_starting_peers_plain_name_gave_is_dialled_before_it_is_answered_again() {
+    let asked = format!("/dns4/start.test/tcp/1{PEER}");
+    let names = Arc::new(Table {
+        ips: HashMap::from([("start.test".into(), vec!["192.0.2.1".parse().unwrap()])]),
+        after: SOON / 2,
+        ..Table::default()
+    });
+    let network = Network {
+        up: vec!["/ip4/192.0.2.1/"],
+        ..Network::default()
+    };
+    let resolver = Resolver::new(names).remembering([asked.parse().unwrap()]);
+    dial(&network, &resolver, &asked).await.unwrap();
+    let again = std::time::Instant::now();
+
+    let reached = dial(&network, &resolver, &asked).await.unwrap();
+
+    assert_eq!(reached, format!("/ip4/192.0.2.1/tcp/1{PEER}"));
+    assert!(again.elapsed() < SOON / 4, "{:?}", again.elapsed());
+}
+
+#[tokio::test]
 async fn a_new_answer_is_dialled_beside_a_remembered_address_and_replaces_it() {
     let asked = format!("/dnsaddr/start.test{PEER}");
     let names = table(&[], &[("start.test", &[record("/ip4/192.0.2.1/tcp/1")])]);
-    let resolver = Resolver::new(names.clone()).remembering([&asked.parse().unwrap()]);
+    let resolver = Resolver::new(names.clone()).remembering([asked.parse().unwrap()]);
     let old = Network {
         up: vec!["/ip4/192.0.2.1/"],
         ..Network::default()

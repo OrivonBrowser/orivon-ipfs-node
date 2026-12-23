@@ -73,8 +73,16 @@ pub const DEFAULT_BOOTSTRAP_PEERS: &[&str] = &[
     "/dnsaddr/am6.bootstrap.libp2p.io/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
     "/dnsaddr/ny5.bootstrap.libp2p.io/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
     "/dnsaddr/va1.bootstrap.libp2p.io/p2p/12D3KooWKnDdG3iXw9eTFijk3EWSunZcFi54Zka4wmtqtt6rPxc8",
+    // The TCP addresses those five published on 2026-12-23. Any DNS answers these names, while the
+    // TXT records of a `/dnsaddr` name take a DNS-over-HTTPS server the network lets through.
+    "/dns4/sing-1.bootstrap.ipni.io/tcp/4001/p2p/QmcZf59bWwK5XFi76CZX8cbJ4BhTzzA3gU1ZjYZcYW3dwt",
+    "/dns4/chic-1-b.bootstrap.ipni.io/tcp/4011/p2p/QmNnooDu7bfjPFoTZYxMNLWUQJyrVwtbZg5gBMjTezGAJN",
+    "/dns4/lith-1.bootstrap.ipni.io/tcp/4001/p2p/QmbLHAnMoJPWSCR5Zhtx6BHJX9KiKNN6tpvbUcqanj75Nb",
+    "/dns4/chic-1.bootstrap.ipni.io/tcp/4001/p2p/QmQCU2EcMqAqQPR2i9bChDtGNJchTbq5TbXJJ16u19uLTa",
+    "/ip4/40.160.9.115/tcp/4001/p2p/12D3KooWKnDdG3iXw9eTFijk3EWSunZcFi54Zka4wmtqtt6rPxc8",
+    "/ip6/2604:2dc0:101:100::138f/tcp/4001/p2p/12D3KooWKnDdG3iXw9eTFijk3EWSunZcFi54Zka4wmtqtt6rPxc8",
     // Kubo's own default list carries this one literal-IPv4 address too (mars.i.ipfs.io); it needs
-    // no DNS lookup, so a node that cannot resolve `/dnsaddr` names still reaches the DHT.
+    // no DNS lookup, so a node that cannot resolve a name at all still reaches the DHT.
     "/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ",
 ];
 
@@ -1001,6 +1009,8 @@ pub struct LightDhtClient {
     /// What answers the names in peers' addresses; without it, libp2p's own resolver does.
     names: Option<orivon_ipfs_dns::Resolver>,
     query_timeout: Duration,
+    /// How long a swarm nothing is heard on is kept.
+    silent: Duration,
     max_providers: usize,
     /// Shared by every clone.
     walks: walks::Walks,
@@ -1025,6 +1035,7 @@ impl LightDhtClient {
             starting_peers: starting_peers(&bootstrap_peers),
             names: None,
             query_timeout: DEFAULT_DHT_QUERY_TIMEOUT,
+            silent: walks::SILENT,
             max_providers: DEFAULT_MAX_DHT_PROVIDERS,
             walks: walks::Walks::default(),
         };
@@ -1038,7 +1049,10 @@ impl LightDhtClient {
     /// Has `names` answer every name in a peer's address, and keep what those of the starting
     /// peers gave.
     fn with_names(mut self, names: orivon_ipfs_dns::Resolver) -> Self {
-        let starting = self.starting_peers.iter().flat_map(|(_, addrs)| addrs);
+        let starting = self.starting_peers.iter().flat_map(|(peer, addrs)| {
+            let dialled = |addr: &Multiaddr| addr.clone().with_p2p(*peer).ok();
+            addrs.iter().filter_map(dialled)
+        });
         self.names = Some(names.remembering(starting));
         self
     }
@@ -1086,11 +1100,11 @@ impl LightDhtClient {
     /// One walk, to its end or until it is asked for its swarm.
     async fn walk(&self, cid: &Cid, mut reins: walks::Reins) -> Result<Vec<Provider>> {
         let started = Instant::now();
-        let mut swarm = self.bootstrapped_swarm().await?;
+        let mut asking = self.bootstrapped_swarm().await?;
         let swarm_ready_ms = started.elapsed().as_millis();
 
         let key = kad::RecordKey::new(&cid.hash().to_bytes());
-        let query_id = swarm.behaviour_mut().kad.get_providers(key.clone());
+        let mut query_id = asking.swarm.behaviour_mut().kad.get_providers(key.clone());
         let mut provider_ids = HashSet::new();
         let mut walk = WalkTally::default();
         let mut ended = "deadline";
@@ -1108,10 +1122,10 @@ impl LightDhtClient {
                     let Ok(asked) = asked else {
                         return Err(RoutingError::WalkUnfinished);
                     };
-                    if let Some(mut query) = swarm.behaviour_mut().kad.query_mut(&query_id) {
+                    if let Some(mut query) = asking.swarm.behaviour_mut().kad.query_mut(&query_id) {
                         query.finish();
                     }
-                    asked.give(swarm);
+                    asked.give(asking);
                     return Err(RoutingError::WalkUnfinished);
                 }
                 _ = &mut deadline => {
@@ -1121,7 +1135,12 @@ impl LightDhtClient {
                     ended = "grace";
                     break;
                 }
-                event = swarm.select_next_some() => {
+                event = asking.next(self) => {
+                    let Some(event) = event? else {
+                        reins.under_way.store(false, Ordering::Relaxed);
+                        query_id = asking.swarm.behaviour_mut().kad.get_providers(key.clone());
+                        continue;
+                    };
                     walk.observe(&event, started);
                     if let SwarmEvent::ConnectionEstablished { peer_id, .. } = &event {
                         if !self.starts_from(peer_id) {
@@ -1156,7 +1175,7 @@ impl LightDhtClient {
                             // A provider that can be dialed ends the walk soon: the rest of the
                             // closest peers hold the same records.
                             if !grace_armed
-                                && reachable_provider_count(&mut swarm, &key, &provider_ids) > 0
+                                && reachable_provider_count(&mut asking.swarm, &key, &provider_ids) > 0
                             {
                                 grace_armed = true;
                                 grace
@@ -1187,6 +1206,7 @@ impl LightDhtClient {
         reins.under_way.store(true, Ordering::Relaxed);
         drop(reins);
         let found = provider_ids.len();
+        let mut swarm = asking.swarm;
         let providers = providers_from_dht(&mut swarm, &key, provider_ids, self.max_providers)?;
         let without_addresses = providers.iter().filter(|p| p.addrs.is_empty()).count();
         let providers =
@@ -1210,9 +1230,9 @@ impl LightDhtClient {
     }
 
     pub async fn records(&self, key: &[u8]) -> Result<Vec<Vec<u8>>> {
-        let mut swarm = self.bootstrapped_swarm().await?;
+        let mut asking = self.bootstrapped_swarm().await?;
         let key = kad::RecordKey::new(&key.to_vec());
-        let query_id = swarm.behaviour_mut().kad.get_record(key);
+        let mut query_id = asking.swarm.behaviour_mut().kad.get_record(key.clone());
         let deadline = tokio::time::sleep(self.query_timeout);
         tokio::pin!(deadline);
         let mut records = Vec::new();
@@ -1225,7 +1245,11 @@ impl LightDhtClient {
                     }
                     break;
                 }
-                event = swarm.select_next_some() => {
+                event = asking.next(self) => {
+                    let Some(event) = event? else {
+                        query_id = asking.swarm.behaviour_mut().kad.get_record(key.clone());
+                        continue;
+                    };
                     let Some(kad::Event::OutboundQueryProgressed { id, result, .. }) = dht_event(event) else {
                         continue;
                     };
@@ -1263,26 +1287,36 @@ impl LightDhtClient {
 
     /// A swarm with the starting peers dialled: that of a walk nobody waits for and that got no
     /// further, with whatever it has connected by now, or a new one.
-    async fn bootstrapped_swarm(&self) -> Result<walks::Swarm> {
+    async fn bootstrapped_swarm(&self) -> Result<walks::Asking> {
         if self.starting_peers.is_empty() {
             return Err(RoutingError::Dht("no valid DHT bootstrap peers".into()));
         }
-        let mut swarm = match self.walks.take_over().await {
-            Some(swarm) => {
+        let mut asking = match self.walks.take_over().await {
+            Some(asking) => {
                 tracing::info!(
                     phase = "dht_swarm_taken_over",
-                    connected = swarm.connected_peers().count()
+                    connected = asking.swarm.connected_peers().count()
                 );
-                swarm
+                asking
             }
-            None => match &self.names {
-                Some(names) => build_named_dht_swarm(self.query_timeout, names.clone())?,
-                #[cfg(not(target_os = "wasi"))]
-                None => build_dht_swarm(self.query_timeout).await?,
-                #[cfg(target_os = "wasi")]
-                None => return Err(RoutingError::Dht("no resolver of peers' names".into())),
-            },
+            None => walks::Asking::new(self.new_swarm().await?),
         };
+        self.dial_starting_peers(&mut asking.swarm);
+        Ok(asking)
+    }
+
+    async fn new_swarm(&self) -> Result<walks::Swarm> {
+        match &self.names {
+            Some(names) => build_named_dht_swarm(self.query_timeout, names.clone()),
+            #[cfg(not(target_os = "wasi"))]
+            None => build_dht_swarm(self.query_timeout).await,
+            #[cfg(target_os = "wasi")]
+            None => Err(RoutingError::Dht("no resolver of peers' names".into())),
+        }
+    }
+
+    /// Dials those that are neither connected nor being dialled.
+    fn dial_starting_peers(&self, swarm: &mut walks::Swarm) {
         for (peer, addrs) in &self.starting_peers {
             for addr in addrs {
                 swarm.behaviour_mut().kad.add_address(peer, addr.clone());
@@ -1296,7 +1330,6 @@ impl LightDhtClient {
                 tracing::debug!(peer = %peer, error = %err, "DHT bootstrap dial rejected");
             }
         }
-        Ok(swarm)
     }
 
     fn starts_from(&self, peer: &PeerId) -> bool {
@@ -1881,7 +1914,9 @@ fn build_named_dht_swarm(
         .authenticate(noise_cfg)
         .multiplex(yamux::Config::default())
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
-    let transport = orivon_ipfs_dns::Transport::new(tcp_transport, names);
+    let limit = tuning.connection_timeout;
+    let tcp_transport = TransportTimeout::new(tcp_transport, limit);
+    let transport = orivon_ipfs_dns::Transport::new(tcp_transport, names).within(limit);
     // The same noise and yamux upgrades over a circuit; the relay transport is tried first and
     // passes every address that is not a circuit address on to the TCP one.
     let (relay_transport, relay_client) = libp2p::relay::client::new(local_peer_id);
@@ -1892,10 +1927,10 @@ fn build_named_dht_swarm(
         )
         .multiplex(yamux::Config::default())
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
-    let transport = relay_transport
+    let transport = TransportTimeout::new(relay_transport, limit)
         .or_transport(transport)
-        .map(|either, _| either.into_inner());
-    let transport = TransportTimeout::new(transport, tuning.connection_timeout).boxed();
+        .map(|either, _| either.into_inner())
+        .boxed();
 
     let swarm_cfg = libp2p::swarm::Config::with_executor(|fut| {
         tokio::spawn(fut);
@@ -2278,22 +2313,21 @@ mod tests {
     const LIBP2P_KEY_CODEC: u64 = 0x72;
 
     #[test]
-    fn every_default_bootstrap_peer_parses_and_one_needs_no_dns() {
+    fn no_default_bootstrap_peer_is_known_by_a_dnsaddr_name_alone() {
         for addr in DEFAULT_BOOTSTRAP_PEERS {
             assert!(
                 parse_p2p_multiaddr(addr).is_some(),
                 "unparsable default bootstrap peer {addr}"
             );
         }
-        let literal: Vec<_> = DEFAULT_BOOTSTRAP_PEERS
-            .iter()
-            .filter(|addr| addr.starts_with("/ip4/"))
-            .collect();
-        assert_eq!(
-            literal.len(),
-            1,
-            "one literal-address fallback for hosts with no DNS"
-        );
+        let starting = LightDhtClient::default().starting_peers;
+        assert_eq!(starting.len(), 6);
+        for (peer, addrs) in starting {
+            let other = addrs
+                .iter()
+                .any(|addr| !matches!(addr.iter().next(), Some(Protocol::Dnsaddr(_))));
+            assert!(other, "{peer}: {addrs:?}");
+        }
     }
 
     #[test]

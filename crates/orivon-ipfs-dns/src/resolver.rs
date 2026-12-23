@@ -16,8 +16,9 @@ pub(super) const MAX_ADDRESSES_PER_NAME: usize = 16;
 #[derive(Debug, Clone)]
 pub struct Resolver {
     names: Arc<dyn Names>,
-    /// What each remembered `/dnsaddr` name last gave. Its keys are set once, so it cannot grow.
-    remembered: Arc<Mutex<HashMap<String, Vec<Multiaddr>>>>,
+    /// What each address a swarm starts from last stood for. Its keys are set once, so it cannot
+    /// grow.
+    remembered: Arc<Mutex<HashMap<Multiaddr, Vec<Multiaddr>>>>,
 }
 
 impl Default for Resolver {
@@ -34,41 +35,34 @@ impl Resolver {
         }
     }
 
-    /// Keeps, for as long as this resolver or a clone of it lives, the addresses given by the
-    /// `/dnsaddr` names of `starting`: they are dialled at once the next time, beside a new lookup.
-    pub fn remembering<'a>(self, starting: impl IntoIterator<Item = &'a Multiaddr>) -> Self {
-        let names = starting.into_iter().filter_map(dnsaddr_host);
-        self.memory().extend(names.map(|host| (host, Vec::new())));
+    /// Keeps, for as long as this resolver or a clone of it lives, what each of `starting` stood
+    /// for: that is dialled at once the next time, beside a new lookup. Each is as a swarm dials
+    /// it, the peer's id included.
+    pub fn remembering(self, starting: impl IntoIterator<Item = Multiaddr>) -> Self {
+        let named = starting.into_iter().filter(|addr| name_at(addr).is_some());
+        self.memory().extend(named.map(|addr| (addr, Vec::new())));
         self
     }
 
-    fn memory(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Multiaddr>>> {
+    /// Whether `addr` is one of those a swarm starts from.
+    pub(super) fn starts_from(&self, addr: &Multiaddr) -> bool {
+        self.memory().contains_key(addr)
+    }
+
+    fn memory(&self) -> std::sync::MutexGuard<'_, HashMap<Multiaddr, Vec<Multiaddr>>> {
         self.remembered
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub(super) fn recall(&self, asked: &Multiaddr) -> Vec<Multiaddr> {
-        dnsaddr_host(asked)
-            .and_then(|host| self.memory().get(&host).cloned())
-            .unwrap_or_default()
-            .into_iter()
-            .filter(|addr| ends_like(addr, asked))
-            .collect()
+        self.memory().get(asked).cloned().unwrap_or_default()
     }
 
     /// `found` is what a lookup of `asked` has given so far.
     pub(super) fn remember(&self, asked: &Multiaddr, found: &[Multiaddr]) {
-        if found.is_empty() {
-            return;
-        }
-        if let Some(kept) = dnsaddr_host(asked).and_then(|host| {
-            let memory = self.memory();
-            memory.contains_key(&host).then_some((memory, host))
-        }) {
-            let (mut memory, host) = kept;
-            let found = found.iter().take(MAX_ADDRESSES_PER_NAME).cloned().collect();
-            memory.insert(host, found);
+        if let Some(kept) = self.memory().get_mut(asked) {
+            *kept = found.iter().take(MAX_ADDRESSES_PER_NAME).cloned().collect();
         }
     }
 
@@ -113,21 +107,9 @@ pub(super) fn name_at(addr: &Multiaddr) -> Option<usize> {
     })
 }
 
-fn dnsaddr_host(addr: &Multiaddr) -> Option<String> {
-    match addr.iter().next() {
-        Some(Protocol::Dnsaddr(host)) => Some(host.into_owned()),
-        _ => None,
-    }
-}
-
-/// Whether `addr` is for the peer that `asked` names, where it names one.
-fn ends_like(addr: &Multiaddr, asked: &Multiaddr) -> bool {
-    addr.ends_with(&asked.iter().skip(1).collect())
-}
-
 /// Whether `addr` is plain TCP, or may turn out to be: the WebAssembly build has no transport for
 /// QUIC or a WebSocket, so nobody is asked for the name in front of one.
-fn over_tcp(addr: &Multiaddr) -> bool {
+pub(super) fn over_tcp(addr: &Multiaddr) -> bool {
     addr.iter().all(|part| {
         matches!(
             part,

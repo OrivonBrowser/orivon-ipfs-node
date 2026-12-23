@@ -54,12 +54,15 @@ A host that runs this node allows `ip-name-lookup` and outgoing TCP connections.
 `crates/orivon-ipfs-dns`; builds for other targets keep libp2p's own resolver. For one dial every name is asked, and up
 to eight addresses are dialled, at the same time; it makes at most 32 lookups, nested `/dnsaddr` names included, and 16
 dials, and takes at most 16 addresses from one name. A name in front of a WebSocket or QUIC address is not looked up:
-this build cannot dial one.
+this build cannot dial one. A name can stand for any address, a private one too: which addresses the node may reach is for
+the host to decide at each connection, as Orivon does.
 
-Where `cloudflare-dns.com` cannot be reached no `/dnsaddr` bootstrap name resolves. The addresses each one gave earlier
-in the same run are dialled at once beside the new lookup, and the bootstrap peer given as a literal address,
-`/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ` (the only one in Kubo's default
-bootstrap list), needs no lookup. A bootstrap peer listed with several addresses is dialled at all of them.
+Each bootstrap peer known by a `/dnsaddr` name is listed (`DEFAULT_BOOTSTRAP_PEERS`) with the TCP addresses that name
+published as well, and is dialled at all of them. Four of those start with an ordinary name, which any DNS answers, so a
+network that drops `cloudflare-dns.com` keeps them; `/ip4/104.131.131.82/tcp/4001` and the addresses of the fifth need no
+lookup at all. What the bootstrap peers' names stood for earlier in the same run is dialled at once beside the new lookup,
+and in the light DHT those names may take 10 s before the 5 s a dial has: a host that asks one resolver after another, as
+Orivon does, can need 7.
 
 ## Extra trusted roots
 
@@ -354,7 +357,8 @@ request waiting for it has gone, at most three such walks at once, and ends by i
 The next request for the same content joins it. What it finds with nobody waiting is kept in memory for five minutes, for
 32 contents, and is the next request's answer. A walk nobody waits for that has reached none but the bootstrap peers
 gives its connections to the next lookup, whatever that is for. It is dropped at once when the block came from
-elsewhere. A walk that got no further than the bootstrap peers and found nobody counts as unfinished, not as "none
+elsewhere. A walk that has heard nothing at all for 10 s starts again on new connections, within the same time: after a
+change of network, or a sleep, the old ones stay open and say nothing. A walk that got no further than the bootstrap peers and found nobody counts as unfinished, not as "none
 found". The walk asks ten peers at a time, holds up to 64 connections and 32
 dials in progress, gives a dial 5 seconds and closes a connection 5 seconds after its last request:
 most peers a walk meets never answer, and a limit it reaches fails the dials that follow, which keeps
@@ -388,6 +392,6 @@ dropped as soon as one answers with providers. An empty answer from the service 
 - The HTTP client resolves names with the host's resolver (`ip-name-lookup`). On a network that
   answers the default delegated service's name with another address, that lookup fails with a
   certificate error and `auto` relies on the DHT.
-- On a network that drops `cloudflare-dns.com` the first walk of a run starts from the one bootstrap peer that has a
-  literal address.
+- On a network that drops `cloudflare-dns.com` a provider whose record holds a `/dnsaddr` name alone is not reached, and a
+  bootstrap peer that has moved is not found.
 - A provider lookup that finds nothing is remembered for 30 seconds.

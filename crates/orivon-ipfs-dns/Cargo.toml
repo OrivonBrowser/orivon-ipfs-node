@@ -10,7 +10,5 @@ async-trait.workspace = true
 futures.workspace = true
 libp2p.workspace = true
 orivon-ipfs-namesys.workspace = true
-tracing.workspace = true
-
-[dev-dependencies]
 tokio.workspace = true
+tracing.workspace = true

@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use orivon_ipfs_dns::{Names, Resolver};
 use tokio::io::copy_bidirectional;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
 
 use super::*;
 
@@ -78,6 +79,7 @@ struct Reached {
     id: PeerId,
     addr: Multiaddr,
     opened: Arc<AtomicUsize>,
+    leave: Arc<Notify>,
 }
 
 impl Reached {
@@ -87,6 +89,12 @@ impl Reached {
 
     fn opened(&self) -> usize {
         self.opened.load(Ordering::Relaxed)
+    }
+
+    /// Nothing more comes through the connections there are, and none of them closes: what a
+    /// computer sees that has changed to another network.
+    fn leave(&self) {
+        self.leave.notify_waiters();
     }
 }
 
@@ -109,14 +117,24 @@ async fn behind_a_door(mut server: DhtServer, delay: Duration) -> Reached {
     let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = format!("/ip4/127.0.0.1/tcp/{}", door.local_addr().unwrap().port());
     let opened = Arc::new(AtomicUsize::new(0));
-    let count = opened.clone();
+    let leave = Arc::new(Notify::new());
+    let (count, left) = (opened.clone(), leave.clone());
     tokio::spawn(async move {
         while let Ok((mut outside, _)) = door.accept().await {
             count.fetch_add(1, Ordering::Relaxed);
+            let left = left.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(delay).await;
-                let mut inside = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
-                let _ = copy_bidirectional(&mut outside, &mut inside).await;
+                let through = async move {
+                    tokio::time::sleep(delay).await;
+                    let mut inside = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+                    let _ = copy_bidirectional(&mut outside, &mut inside).await;
+                };
+                tokio::pin!(through);
+                tokio::select! {
+                    _ = &mut through => return,
+                    _ = left.notified() => {}
+                }
+                futures::future::pending::<()>().await;
             });
         }
     });
@@ -124,6 +142,7 @@ async fn behind_a_door(mut server: DhtServer, delay: Duration) -> Reached {
         id,
         addr: addr.parse().unwrap(),
         opened,
+        leave,
     }
 }
 
@@ -314,4 +333,30 @@ async fn a_starting_peer_whose_name_is_silent_is_dialled_at_its_other_address() 
         "{:?}",
         asked.elapsed()
     );
+}
+
+/// The first request's walk has its starting peer, and waits for the far one, when the network is
+/// left: the connection it holds is dead, and nothing says so.
+#[tokio::test(flavor = "multi_thread")]
+async fn connections_of_a_network_left_behind_hold_up_neither_the_same_content_nor_other() {
+    for next in [content(1), content(2)] {
+        let (start, far, _) = two_steps().await;
+        let mut dht = client(vec![start.listed()]);
+        dht.silent = SLOW * 3;
+        let (first, begun) = (dht.clone(), content(1));
+        let first = tokio::spawn(async move { first.providers(&begun).await });
+        while far.opened() == 0 {
+            tokio::time::sleep(SLOW / 50).await;
+        }
+        first.abort();
+        start.leave();
+        far.leave();
+        let asked = Instant::now();
+
+        let told = dht.providers(&next).await;
+
+        assert!(asked.elapsed() < SLOW * 8, "{:?}", asked.elapsed());
+        assert_eq!(start.opened(), 2);
+        assert_eq!(told.unwrap().len(), usize::from(next == content(1)));
+    }
 }

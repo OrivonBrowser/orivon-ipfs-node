@@ -10,10 +10,15 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use futures::StreamExt as _;
+use libp2p::swarm::SwarmEvent;
+use libp2p::{identify, ping};
 use tokio::sync::{oneshot, watch};
 use tracing::Instrument as _;
 
-use super::{DhtBehaviour, LightDhtClient, Provider, Result, RoutingError};
+use super::{
+    DhtBehaviour, DhtBehaviourEvent, LightDhtClient, Provider, Result, RoutingError,
+};
 
 /// Walks that go on with nobody waiting. Each holds up to 64 connections, and a person who gave
 /// up on a page has seldom left more than its first few blocks unanswered.
@@ -26,7 +31,64 @@ const FOUND_KEPT: Duration = Duration::from_secs(5 * 60);
 /// Contents whose providers wait to be asked for, each with at most the providers of one lookup.
 const MAX_FOUND_KEPT: usize = 32;
 
+/// How long a swarm may go without a sign of life before the walk begins again on a new one. A
+/// dial has 5 s, and the names of the peers a walk starts from 6 to 7 s where DNS-over-HTTPS is
+/// dropped.
+pub(super) const SILENT: Duration = Duration::from_secs(10);
+
 pub(super) type Swarm = libp2p::Swarm<DhtBehaviour>;
+
+/// The swarm a walk asks with. Its connections may be those of a network the computer has since
+/// left, which the system does not notice for minutes: one nothing was heard on for
+/// [`LightDhtClient::silent`] is replaced.
+pub(super) struct Asking {
+    pub(super) swarm: Swarm,
+    heard: tokio::time::Instant,
+}
+
+impl Asking {
+    pub(super) fn new(swarm: Swarm) -> Self {
+        Self {
+            swarm,
+            heard: tokio::time::Instant::now(),
+        }
+    }
+
+    /// What happens next; nothing when the swarm was replaced, which has yet to be asked anything.
+    /// Dropped before it is done, it loses nothing.
+    pub(super) async fn next(
+        &mut self,
+        dht: &LightDhtClient,
+    ) -> Result<Option<SwarmEvent<DhtBehaviourEvent>>> {
+        tokio::select! {
+            event = self.swarm.select_next_some() => {
+                if is_a_sign_of_life(&event) {
+                    self.heard = tokio::time::Instant::now();
+                }
+                Ok(Some(event))
+            }
+            _ = tokio::time::sleep_until(self.heard + dht.silent) => {
+                tracing::info!(phase = "dht_swarm_replaced");
+                let mut swarm = dht.new_swarm().await?;
+                dht.dial_starting_peers(&mut swarm);
+                *self = Self::new(swarm);
+                Ok(None)
+            }
+        }
+    }
+}
+
+fn is_a_sign_of_life(event: &SwarmEvent<DhtBehaviourEvent>) -> bool {
+    matches!(
+        event,
+        SwarmEvent::ConnectionEstablished { .. }
+            | SwarmEvent::Behaviour(
+                DhtBehaviourEvent::Kad(_)
+                    | DhtBehaviourEvent::Identify(identify::Event::Received { .. })
+                    | DhtBehaviourEvent::Ping(ping::Event { result: Ok(_), .. })
+            )
+    )
+}
 
 /// How a walk ended. An error is told to everybody who waits, so it is kept as what can be told
 /// more than once.
@@ -60,14 +122,14 @@ impl From<Ended> for Result<Vec<Provider>> {
 
 /// Asks a walk for its swarm.
 pub(super) struct HandOver {
-    to: oneshot::Sender<Swarm>,
+    to: oneshot::Sender<Asking>,
     /// Kept until the walk has answered: closed before, it would tell the walk to end.
     _waiting: watch::Sender<usize>,
 }
 
 impl HandOver {
-    pub(super) fn give(self, swarm: Swarm) {
-        let _ = self.to.send(swarm);
+    pub(super) fn give(self, asking: Asking) {
+        let _ = self.to.send(asking);
     }
 }
 
@@ -274,8 +336,8 @@ impl Walks {
 
     /// The swarm of a walk nobody waits for that has reached only the peers every walk starts
     /// from, which ends that walk.
-    pub(super) async fn take_over(&self) -> Option<Swarm> {
-        let (to, swarm) = oneshot::channel();
+    pub(super) async fn take_over(&self) -> Option<Asking> {
+        let (to, asking) = oneshot::channel();
         {
             let mut state = self.state();
             let key = state
@@ -293,7 +355,7 @@ impl Walks {
             };
             walk.hand_over.send(asked).ok()?;
         }
-        swarm.await.ok()
+        asking.await.ok()
     }
 }
 

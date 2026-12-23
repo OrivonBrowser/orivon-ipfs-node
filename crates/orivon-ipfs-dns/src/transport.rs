@@ -4,6 +4,7 @@ use std::collections::{HashSet, VecDeque};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use futures::future::{BoxFuture, MapErr};
 use futures::stream::FuturesUnordered;
@@ -12,7 +13,7 @@ use libp2p::core::transport::{DialOpts, ListenerId, TransportError, TransportEve
 use libp2p::multiaddr::Protocol;
 use libp2p::Multiaddr;
 
-use super::resolver::{name_at, Resolver};
+use super::resolver::{name_at, over_tcp, Resolver};
 
 /// Lookups made for one dial, nested `/dnsaddr` names included: names that point at each other
 /// end here.
@@ -21,10 +22,15 @@ const MAX_LOOKUPS: usize = 32;
 const MAX_DIALS: usize = 16;
 /// Addresses of one peer dialled at the same time, as many as a swarm dials of those it was given.
 const DIALS_AT_ONCE: usize = 8;
+/// What the names of a peer the swarm starts from may take before the time a dial has. Where
+/// DNS-over-HTTPS is dropped, Orivon asks it for 2.5 s before this computer's DNS, and then the
+/// server at the address given for its certificate, for up to 4 s.
+const STARTING_NAMES_WITHIN: Duration = Duration::from_secs(10);
 
 pub struct Transport<T> {
     inner: Arc<Mutex<T>>,
     resolver: Resolver,
+    limit: Option<Duration>,
 }
 
 impl<T> Transport<T> {
@@ -32,7 +38,15 @@ impl<T> Transport<T> {
         Self {
             inner: Arc::new(Mutex::new(inner)),
             resolver,
+            limit: None,
         }
+    }
+
+    /// Ends the dial of an address with a name after `limit`, lookups included. One of a peer the
+    /// swarm starts from has [`STARTING_NAMES_WITHIN`] more: without those peers there is no other.
+    pub fn within(mut self, limit: Duration) -> Self {
+        self.limit = Some(limit);
+        self
     }
 }
 
@@ -99,7 +113,24 @@ where
                 .map_err(|err| err.map(Error::Transport))?;
             return Ok(dial.map_err(Error::Transport).boxed());
         }
-        Ok(dial_named(self.inner.clone(), self.resolver.clone(), addr, opts).boxed())
+        if !over_tcp(&addr) {
+            return Err(TransportError::MultiaddrNotSupported(addr));
+        }
+        let patience = match self.resolver.starts_from(&addr) {
+            true => STARTING_NAMES_WITHIN,
+            false => Duration::ZERO,
+        };
+        let limit = self.limit.map(|limit| limit + patience);
+        let dial = dial_named(self.inner.clone(), self.resolver.clone(), addr, opts);
+        Ok(async move {
+            match limit {
+                None => dial.await,
+                Some(limit) => tokio::time::timeout(limit, dial)
+                    .await
+                    .unwrap_or_else(|_| Err(Error::Name(format!("not reached in {limit:?}")))),
+            }
+        }
+        .boxed())
     }
 
     fn poll(
