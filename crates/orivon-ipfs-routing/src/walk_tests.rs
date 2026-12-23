@@ -371,28 +371,27 @@ async fn connections_of_a_network_left_behind_hold_up_neither_the_same_content_n
     }
 }
 
-/// Names are asked for only where the starting peers that need none are not reached, or know
-/// nobody, and at once by the walk after that.
+/// Names are asked for only where the starting peers that need none know nobody or refuse, and by
+/// the next walk where they are silent.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_name_is_looked_up_only_where_the_addresses_without_one_lead_nowhere() {
-    let shut = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let silent = format!(
-        "/ip4/127.0.0.1/tcp/{}/p2p/{}",
-        shut.local_addr().unwrap().port(),
-        PeerId::random()
-    );
+    let nobody = |listener: &TcpListener| {
+        let port = listener.local_addr().unwrap().port();
+        format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", PeerId::random())
+    };
+    let hears = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = nobody(&hears);
+    let refuses = nobody(&TcpListener::bind("127.0.0.1:0").await.unwrap());
     let mut near = server();
     holds(&mut near, &content(1));
     let near = behind_a_door(near, Duration::ZERO).await;
     let mut far = server();
     let provider = holds(&mut far, &content(2));
     let far = behind_a_door(far, Duration::ZERO).await;
-    let within = |dht: &mut LightDhtClient| dht.head_start = SLOW;
 
     // The near one is reached and knows somebody: nobody is asked for the far one's name.
     let names = Arc::new(Records::default());
-    let mut dht = client_with(vec![near.listed(), far.named()], names.clone());
-    within(&mut dht);
+    let dht = client_with(vec![near.listed(), far.named()], names.clone());
     assert_eq!(dht.providers(&content(1)).await.unwrap().len(), 1);
     tokio::time::sleep(SLOW * 2).await;
     assert_eq!((names.1.load(Ordering::Relaxed), far.opened()), (0, 0));
@@ -413,13 +412,20 @@ async fn a_name_is_looked_up_only_where_the_addresses_without_one_lead_nowhere()
         (1, 2)
     );
 
-    // Nobody is reached without a lookup: that takes the head start once, and not again.
-    let mut dht = client_with(vec![silent, far.named()], names);
-    within(&mut dht);
-    for (least, most) in [(SLOW, SLOW * 4), (Duration::ZERO, SLOW)] {
-        let asked = Instant::now();
-        assert_eq!(dht.providers(&content(2)).await.unwrap().len(), 1);
-        let took = asked.elapsed();
-        assert!(took >= least && took < most, "{took:?}");
-    }
+    let dht = client_with(vec![refuses, far.named()], names.clone());
+    let asked = Instant::now();
+    assert_eq!(dht.providers(&content(2)).await.unwrap().len(), 1);
+    assert!(asked.elapsed() < SLOW, "{:?}", asked.elapsed());
+    assert_eq!(names.1.load(Ordering::Relaxed), 3);
+
+    let dht = client_with(vec![silent, far.named()], names.clone());
+    let told = dht.providers(&content(2)).await;
+    assert!(
+        matches!(told, Err(RoutingError::WalkUnfinished)),
+        "{told:?}"
+    );
+    assert_eq!(names.1.load(Ordering::Relaxed), 3);
+    let asked = Instant::now();
+    assert_eq!(dht.providers(&content(2)).await.unwrap().len(), 1);
+    assert!(asked.elapsed() < SLOW, "{:?}", asked.elapsed());
 }

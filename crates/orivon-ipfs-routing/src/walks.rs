@@ -38,14 +38,13 @@ pub(super) const SILENT: Duration = Duration::from_secs(10);
 
 pub(super) type Swarm = libp2p::Swarm<DhtBehaviour>;
 
-/// How long the starting peers dialled so far have to be reached before more is looked up: past
-/// the 5 s a dial has. Names asked for in a short outage fill the DNS-over-HTTPS connection, and
-/// the page's own lookup waits behind them for seconds once the network is back.
-pub(super) const HEAD_START: Duration = Duration::from_secs(6);
-
 /// What it takes to dial a starting peer at one of its addresses. A walk begins with those that
-/// need no lookup, and goes further when it reached nobody or found nobody: on a slow line each
-/// name asked at the start of a run is one more beside those a page is waiting for.
+/// need no lookup, and goes further when it found nobody: on a slow line each name asked at the
+/// start of a run is one more beside those a page is waiting for.
+///
+/// Where nobody so much as answered, the next walk begins further. The network may only be away
+/// for a moment, and a name asked for in that moment can hold up the host's other lookups for the
+/// 5 s a system's resolver waits, long after the network is back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Takes {
     NoLookup,
@@ -74,26 +73,26 @@ pub(super) struct Asking {
     pub(super) swarm: Swarm,
     /// When something was heard last, or more addresses dialled.
     heard: tokio::time::Instant,
-    /// The starting peers' addresses that were dialled so far.
+    /// The starting peers' addresses that were dialled so far, and when the last were.
     pub(super) dialled: Takes,
-    /// When more are, unless somebody is reached before.
-    further_at: Option<tokio::time::Instant>,
+    dialled_at: tokio::time::Instant,
+    reached_somebody: bool,
 }
 
 impl Asking {
-    /// Begins with the addresses a starting peer was reached at the last time.
     pub(super) fn new(swarm: Swarm, dht: &LightDhtClient) -> Self {
-        let last = *last_reached(dht);
-        let first = last.or_else(|| dht.takes().next());
+        let first = begin_with(dht).or_else(|| dht.takes().next());
         Self::begin(swarm, dht, first.unwrap_or(Takes::Dnsaddr))
     }
 
     fn begin(swarm: Swarm, dht: &LightDhtClient, dialled: Takes) -> Self {
+        let now = tokio::time::Instant::now();
         let mut asking = Self {
             swarm,
-            heard: tokio::time::Instant::now(),
+            heard: now,
             dialled,
-            further_at: None,
+            dialled_at: now,
+            reached_somebody: false,
         };
         asking.dial(dht);
         asking
@@ -101,14 +100,9 @@ impl Asking {
 
     /// Dials the starting peers that are neither connected nor being dialled.
     pub(super) fn dial(&mut self, dht: &LightDhtClient) {
+        self.dialled_at = tokio::time::Instant::now();
         let condition = PeerCondition::DisconnectedAndNotDialing;
         dht.dial_starting_peers(&mut self.swarm, condition, |takes| takes <= self.dialled);
-        self.wait_before_going_further(dht);
-    }
-
-    fn wait_before_going_further(&mut self, dht: &LightDhtClient) {
-        let further = dht.takes().any(|takes| takes > self.dialled);
-        self.further_at = further.then(|| tokio::time::Instant::now() + dht.head_start);
     }
 
     /// Dials the starting peers at the addresses that take more than those dialled so far. False
@@ -119,41 +113,47 @@ impl Asking {
         };
         tracing::info!(phase = "dht_starting_peers_looked_up", takes = ?more);
         self.dialled = more;
-        self.heard = tokio::time::Instant::now();
+        self.dialled_at = tokio::time::Instant::now();
+        self.heard = self.dialled_at;
         // Beside a dial that has had no answer so far.
         let condition = PeerCondition::Disconnected;
         dht.dial_starting_peers(&mut self.swarm, condition, |takes| takes == more);
-        self.wait_before_going_further(dht);
         true
     }
 
-    /// What happens next; nothing when there are other peers to ask than before, and the question
-    /// has to be put again. Dropped before it is done, it loses nothing.
+    /// The question ended with nobody found: goes further, or leaves that to the next walk where
+    /// the starting peers were silent for as long as a dial has. False when this walk is over.
+    pub(super) fn nobody_found(&mut self, dht: &LightDhtClient) -> bool {
+        let silent = self.dialled_at.elapsed() >= super::DHT_CONNECTION_TIMEOUT;
+        if self.reached_somebody || !silent {
+            return self.go_further(dht);
+        }
+        if let Some(more) = dht.takes().find(|takes| *takes > self.dialled) {
+            *begin_with(dht) = Some(more);
+        }
+        false
+    }
+
+    /// What happens next; nothing when the swarm was replaced, which has yet to be asked anything.
+    /// Dropped before it is done, it loses nothing.
     pub(super) async fn next(
         &mut self,
         dht: &LightDhtClient,
     ) -> Result<Option<SwarmEvent<DhtBehaviourEvent>>> {
-        let silent_at = self.heard + dht.silent;
         tokio::select! {
             event = self.swarm.select_next_some() => {
                 if is_a_sign_of_life(&event) {
                     self.heard = tokio::time::Instant::now();
                 }
                 if let SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } = &event {
-                    self.further_at = None;
+                    self.reached_somebody = true;
                     if dht.starts_from(peer_id) {
-                        *last_reached(dht) = Some(Takes::to_dial(endpoint.get_remote_address()));
+                        *begin_with(dht) = Some(Takes::to_dial(endpoint.get_remote_address()));
                     }
                 }
                 Ok(Some(event))
             }
-            _ = tokio::time::sleep_until(self.further_at.unwrap_or(silent_at)),
-                if self.further_at.is_some() =>
-            {
-                self.go_further(dht);
-                Ok(None)
-            }
-            _ = tokio::time::sleep_until(silent_at) => {
+            _ = tokio::time::sleep_until(self.heard + dht.silent) => {
                 tracing::info!(phase = "dht_swarm_replaced");
                 *self = Self::begin(dht.new_swarm().await?, dht, self.dialled);
                 Ok(None)
@@ -162,8 +162,8 @@ impl Asking {
     }
 }
 
-fn last_reached(dht: &LightDhtClient) -> MutexGuard<'_, Option<Takes>> {
-    dht.last_reached
+fn begin_with(dht: &LightDhtClient) -> MutexGuard<'_, Option<Takes>> {
+    dht.begin_with
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }

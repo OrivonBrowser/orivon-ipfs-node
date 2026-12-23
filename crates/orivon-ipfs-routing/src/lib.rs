@@ -1014,11 +1014,11 @@ pub struct LightDhtClient {
     query_timeout: Duration,
     /// How long a swarm nothing is heard on is kept.
     silent: Duration,
-    head_start: Duration,
     /// The addresses a walk begins with, where it is not enough to reach one starting peer.
     at_least: walks::Takes,
-    /// What it took to reach a starting peer the last time; shared by every clone.
-    last_reached: Arc<Mutex<Option<walks::Takes>>>,
+    /// The addresses the next walk begins with: what it took to reach a starting peer the last
+    /// time, or more where none answered. Shared by every clone.
+    begin_with: Arc<Mutex<Option<walks::Takes>>>,
     max_providers: usize,
     /// Shared by every clone.
     walks: walks::Walks,
@@ -1044,9 +1044,8 @@ impl LightDhtClient {
             names: None,
             query_timeout: DEFAULT_DHT_QUERY_TIMEOUT,
             silent: walks::SILENT,
-            head_start: walks::HEAD_START,
             at_least: walks::Takes::NoLookup,
-            last_reached: Arc::default(),
+            begin_with: Arc::default(),
             max_providers: DEFAULT_MAX_DHT_PROVIDERS,
             walks: walks::Walks::default(),
         };
@@ -1196,7 +1195,7 @@ impl LightDhtClient {
                         }
                         QueryResult::GetProviders(Ok(GetProvidersOk::FinishedWithNoAdditionalRecord { .. })) => {
                             // Every starting peer is asked before nobody is said to have it.
-                            if provider_ids.is_empty() && asking.go_further(self) {
+                            if provider_ids.is_empty() && asking.nobody_found(self) {
                                 query_id = asking.swarm.behaviour_mut().kad.get_providers(key.clone());
                                 continue;
                             }
@@ -1280,7 +1279,7 @@ impl LightDhtClient {
                             Ok(GetRecordOk::FinishedWithNoAdditionalRecord { .. })
                             | Err(GetRecordError::NotFound { .. }),
                         ) => {
-                            if records.is_empty() && asking.go_further(self) {
+                            if records.is_empty() && asking.nobody_found(self) {
                                 query_id = asking.swarm.behaviour_mut().kad.get_record(key.clone());
                                 continue;
                             }

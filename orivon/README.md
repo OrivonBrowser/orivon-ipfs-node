@@ -60,12 +60,14 @@ the host to decide at each connection, as Orivon does.
 Each bootstrap peer known by a `/dnsaddr` name is listed (`DEFAULT_BOOTSTRAP_PEERS`) with the TCP addresses that name
 published as well. A walk of the light DHT begins with `/ip4/104.131.131.82/tcp/4001` and the addresses of the fifth,
 which need no lookup: one bootstrap peer is enough, and each lookup saved is one less beside those a page is waiting for.
-It goes further when none of them was reached in 6 s, and before it says that nobody has the content: first to the
-ordinary names that the other four published, which any DNS answers, so a network that drops `cloudflare-dns.com` keeps
-them, and after the same wait to the `/dnsaddr` names. The next walk begins with what was needed to reach one, and a walk
-made because every provider known so far has failed begins with the names as well: from more peers it meets others. What a name
-stood for earlier in the same run is dialled at once, beside the new lookup. These names may take 10 s before the 5 s a
-dial has: a host that asks one resolver after another, as Orivon does, can need 7.
+Before it says that nobody has the content it goes further: to the ordinary names that the other four published, which
+any DNS answers, so a network that drops `cloudflare-dns.com` keeps them, and then to the `/dnsaddr` names. Where the
+bootstrap peers dialled so far were silent for the 5 s a dial has, it ends, and the next walk begins further: a name asked
+for while the network is away for a moment can hold up the host's other lookups for seconds after it is back. The next
+walk begins with what was needed to reach one, and a walk made because every provider known so far has failed begins with
+the names as well: from more peers it meets others. What a name stood for earlier in the same run is dialled at once,
+beside the new lookup. These names may take 10 s before the 5 s a dial has: a host that asks one resolver after another,
+as Orivon does, can need 7.
 
 ## Extra trusted roots
 
