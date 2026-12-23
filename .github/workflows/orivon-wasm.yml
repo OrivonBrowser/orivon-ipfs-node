@@ -18,7 +18,7 @@ jobs:
       RUSTUP_HOME: /home/runner/.rustup
       CARGO_HOME: /home/runner/.cargo
       CARGO_JOBS: 4
-      # Named, never `stable`: a newer standard library may ask Orivon's WASI host for functions it does not have.
+      # Named, never `stable`: the published build comes from the compiler the node was measured with.
       RUST_TOOLCHAIN: 1.99.1
     steps:
       - name: Check out repository

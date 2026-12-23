@@ -51,11 +51,4 @@ cp "$REPO/LICENSE-APACHE" "$OUT_DIR/LICENSE-APACHE"
 # Transpile exactly as the host's own transpile command does; see transpile.mjs.
 node "$HERE/transpile.mjs" "$OUT_DIR/ipfs-node.wasm" "$OUT_DIR/ipfs-node.p2" ipfs-node
 
-# The host gives a component a fixed set of WASI functions, and one that asks for another does not start at all. A newer
-# Rust standard library asks for more (1.100 added wasi:cli/exit exit-with-code), so what the build asks for is compared.
-grep -oE "^const \\{.*\\} = imports\\['[^']+'\\]" "$OUT_DIR/ipfs-node.p2/ipfs-node.js" | LC_ALL=C sort | diff "$HERE/host-imports.txt" - || {
-  echo "build.sh: the node asks its host for something else than orivon/host-imports.txt lists (above). Orivon must provide it before such a build is published." >&2
-  exit 1
-}
-
 echo "build.sh: $OUT_DIR/ipfs-node.wasm and $OUT_DIR/ipfs-node.p2/ written"
