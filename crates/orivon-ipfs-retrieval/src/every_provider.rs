@@ -1,5 +1,5 @@
-//! What is asked for a block beyond the providers a lookup first named: the
-//! ones its directories named later, and, once all have failed, everybody.
+//! What is asked for a block beyond the providers a lookup first named: what
+//! the directories say after it, and, once all have failed, everybody.
 
 use std::collections::HashSet;
 
@@ -53,8 +53,8 @@ impl<T> Drop for AbortOnDrop<T> {
 
 impl HttpRetriever {
     /// The routing's answer for `cid`, or a lookup left unfinished at the
-    /// request's deadline for one. What its directories say afterwards joins
-    /// the providers known for the block.
+    /// request's deadline for one. When it names only peers, what the other
+    /// directories say afterwards joins the providers known for the block.
     pub(super) async fn lookup(
         &self,
         cid: &Cid,
@@ -69,7 +69,11 @@ impl HttpRetriever {
         )
         .await
         .unwrap_or(Err(RoutingError::WalkUnfinished))?;
-        if let Some(mut later) = found.later {
+        // An answer naming a server is not listened past: reading the others
+        // beside its fetch slows the fetch, and they are asked again if it
+        // fails or stays silent.
+        let server = found.providers.iter().any(|p| !p.http_urls.is_empty());
+        if let Some(mut later) = found.later.filter(|_| !server) {
             let (retriever, cid) = (self.clone(), *cid);
             let heard = ask.later.clone();
             let listening = tokio::spawn(
@@ -91,8 +95,8 @@ impl HttpRetriever {
         Ok(found.providers)
     }
 
-    /// Fetches from `providers`; should they be silent, the ones named later
-    /// are asked beside them.
+    /// Fetches from `providers`; should they be silent, whoever else the
+    /// directories name is asked beside them.
     pub(super) async fn fetch_from_known_providers(
         &self,
         cid: &Cid,
@@ -100,25 +104,21 @@ impl HttpRetriever {
         context: Option<RetrievalRequestContext>,
     ) -> Result<(Block, RetrievalSource)> {
         let first = self.fetch_from_providers_with_source(cid, providers, context.clone());
-        let Ok(mut later) = NETWORK_ASK.try_with(|ask| ask.later.subscribe()) else {
+        let Ok(until) = NETWORK_ASK.try_with(|ask| ask.lookup_by) else {
             return first.await;
         };
         let beside = async {
             // As long as a shared fetch is waited for before being made again: a
             // server that is only slow is not doubled.
             tokio::time::sleep(BLOCK_FETCH_COALESCE_HEDGE_AFTER).await;
-            let new = loop {
-                let new = untried(&later.borrow_and_update(), providers);
-                if !new.is_empty() && !self.receiving.contains(cid) {
-                    break new;
-                }
-                tokio::select! {
-                    changed = later.changed() => if changed.is_err() {
-                        std::future::pending::<()>().await;
-                    },
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
-                }
-            };
+            while self.receiving.contains(cid) {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            let named = self.routing.directories(cid, until).await.providers;
+            let new = untried(&with_later_providers(&named), providers);
+            if new.is_empty() {
+                std::future::pending::<()>().await;
+            }
             tracing::info!(phase = "later_providers_asked", cid = %cid, provider_count = new.len());
             self.fetch_from_providers_with_source(cid, &new, context.clone())
                 .await
