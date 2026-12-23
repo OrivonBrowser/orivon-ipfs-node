@@ -326,6 +326,14 @@ sends wrong bytes is not asked again for ten minutes; one that fails to answer i
 `http://` providers (an IP and port in the provider record) are read in plaintext; the CID check is what
 makes that safe.
 
+Some networks let a connection to a hosting company begin and stop it once some 16 kB have come in. When a
+provider's answer has been silent for 3 s, its next piece is asked for beside it as a byte range, on a connection of
+its own. If that piece arrives while the first connection is still silent, the rest of the block is fetched the same
+way, eight pieces at once, each a little shorter than what the first connection carried; the provider is then asked
+in pieces from the start for ten minutes, and one `connection_cut_short` line is logged. A provider that gives no
+byte ranges fails at the 20 s silence limit as before. The block is checked against its CID in every case
+(`crates/orivon-ipfs-namesys/src/pieces.rs`).
+
 Two hosts are asked at once only until one sends its headers; the other is dropped there. A server is
 never asked for a block it is still being asked for. A provider lookup that did not finish is not "none
 found": it is made once more, both ending within 30 s of the request. A raw block is answered within 35 s,

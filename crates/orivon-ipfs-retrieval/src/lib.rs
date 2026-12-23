@@ -3957,7 +3957,7 @@ impl HttpRetriever {
         let mut arriving = None;
         let response = timeout(
             HTTP_PROVIDER_HARD_LIMIT,
-            orivon_ipfs_namesys::wasi_http::get_allow_plaintext_while_moving(
+            orivon_ipfs_namesys::pieces::get_past_cuts(
                 url.as_str(),
                 &[("accept", "application/vnd.ipld.raw")],
                 HTTP_PROVIDER_SILENCE,
