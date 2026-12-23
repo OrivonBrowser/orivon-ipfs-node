@@ -27,6 +27,10 @@ pub(crate) const MAX_RETRY_AFTER: Duration = PASSING_STEPS[PASSING_STEPS.len() -
 /// A run of failures is over once its last set-aside ended this long ago.
 const FORGET_AFTER: Duration = Duration::from_secs(5 * 60);
 
+/// A peer that answered within this is taken to be up: its silence about one
+/// block says less than silence from one never heard.
+const ANSWERED_LATELY: Duration = Duration::from_secs(60);
+
 #[derive(Clone, Copy)]
 struct Entry {
     refused_until: Option<Instant>,
@@ -34,6 +38,7 @@ struct Entry {
     /// Before this, the server itself asked not to be asked again.
     not_before: Instant,
     failures: usize,
+    answered_at: Option<Instant>,
 }
 
 impl Entry {
@@ -43,6 +48,7 @@ impl Entry {
             resting_until: now,
             not_before: now,
             failures: 0,
+            answered_at: None,
         }
     }
 
@@ -144,6 +150,36 @@ impl SetAside {
         });
     }
 
+    /// A peer gave a good answer, "I do not have it" among them: its run of
+    /// failures is over. A rest already running is left to end by itself.
+    pub(crate) fn answered(&self, key: &str) {
+        self.update(key, |entry, now| {
+            entry.failures = 0;
+            entry.answered_at = Some(now);
+            entry.resting_until = entry.resting_until.max(now);
+        });
+    }
+
+    /// A peer asked at `asked_at` said nothing. One that answered lately is
+    /// passed over in the short steps of [`Self::failed`], another for `otherwise`.
+    /// Returns how long it is passed over from now.
+    pub(crate) fn silent(&self, key: &str, asked_at: Instant, otherwise: Duration) -> Duration {
+        let up = self
+            .entries()
+            .get(key)
+            .and_then(|entry| entry.answered_at)
+            .is_some_and(|at| at.elapsed() < ANSWERED_LATELY);
+        if up {
+            self.failed(key, asked_at, None);
+        } else {
+            self.rest(key, otherwise);
+        }
+        match self.standing(key) {
+            Standing::Resting { until, .. } => until.saturating_duration_since(Instant::now()),
+            _ => Duration::ZERO,
+        }
+    }
+
     pub(crate) fn succeeded(&self, key: &str) {
         let now = Instant::now();
         let mut entries = self.entries();
@@ -204,10 +240,32 @@ mod tests {
     }
 
     #[test]
+    fn a_silent_peer_that_answered_lately_rests_far_shorter() {
+        let set_aside = SetAside::default();
+        let ttl = Duration::from_secs(30);
+        set_aside.silent("unheard", Instant::now(), ttl);
+        assert_eq!(resting_for(&set_aside, "unheard"), 30);
+
+        set_aside.answered("heard");
+        assert_eq!(set_aside.standing("heard"), Standing::Open);
+        for expected in [1, 2, 5] {
+            set_aside.silent("heard", Instant::now(), ttl);
+            assert_eq!(resting_for(&set_aside, "heard"), expected);
+            end_rest(&set_aside, "heard");
+        }
+        // Whatever ran its failures up, a new answer ends the run.
+        set_aside.answered("heard");
+        end_rest(&set_aside, "heard");
+        set_aside.silent("heard", Instant::now(), ttl);
+        assert_eq!(resting_for(&set_aside, "heard"), 1);
+    }
+
+    #[test]
     fn a_success_does_not_lift_a_refusal() {
         let set_aside = SetAside::default();
         set_aside.refuse("server");
         set_aside.succeeded("server");
+        set_aside.answered("server");
         assert_eq!(set_aside.standing("server"), Standing::Refused);
     }
 }

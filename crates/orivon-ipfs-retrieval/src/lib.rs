@@ -4497,7 +4497,7 @@ impl HttpRetriever {
         let result = match result {
             Ok(Ok(result)) => result,
             Ok(Err(err)) => {
-                self.mark_bitswap_timeout_peers(cid, &err, peer_count);
+                self.mark_bitswap_timeout_peers(cid, &err, peer_count, bitswap_started);
                 tracing::info!(
                     phase = "bitswap_fetch",
                     cid = %cid,
@@ -4615,6 +4615,7 @@ impl HttpRetriever {
         cid: &Cid,
         err: &RetrievalError,
         attempted_peer_count: usize,
+        asked_at: Instant,
     ) {
         let timeout_peers = bitswap_timeout_peers(err);
         if timeout_peers.is_empty() {
@@ -4631,13 +4632,15 @@ impl HttpRetriever {
             return;
         }
         for peer in timeout_peers {
+            let rest = self
+                .set_aside
+                .silent(peer, asked_at, BAD_BITSWAP_PROVIDER_TTL);
             tracing::info!(
                 phase = "bitswap_peer_timeout",
                 cid = %cid,
                 peer = %peer,
-                ttl_secs = BAD_BITSWAP_PROVIDER_TTL.as_secs()
+                ttl_ms = rest.as_millis()
             );
-            self.set_aside.rest(peer, BAD_BITSWAP_PROVIDER_TTL);
         }
     }
 
@@ -4737,7 +4740,7 @@ impl HttpRetriever {
         if let Some(client) = client.as_ref() {
             return Ok(client.clone());
         }
-        let spawned = SharedBitswapClient::spawn().await?;
+        let spawned = SharedBitswapClient::spawn_with(self.set_aside.clone()).await?;
         *client = Some(spawned.clone());
         Ok(spawned)
     }
@@ -5419,15 +5422,18 @@ impl HttpRetriever {
             }
             return;
         };
+        let rest = self.set_aside.silent(
+            &peer.id.to_string(),
+            Instant::now(),
+            BAD_BITSWAP_PROVIDER_TTL,
+        );
         tracing::info!(
             phase = "bitswap_peer_timeout",
             cid = %cid,
             peer = %peer.id,
-            ttl_secs = BAD_BITSWAP_PROVIDER_TTL.as_secs(),
+            ttl_ms = rest.as_millis(),
             reason = "session_shortcut_timeout"
         );
-        self.set_aside
-            .rest(&peer.id.to_string(), BAD_BITSWAP_PROVIDER_TTL);
     }
 
     async fn store_bitswap_result(&self, cid: &Cid, result: BitswapFetchResult) -> Result<Block> {
@@ -7818,10 +7824,14 @@ struct BitswapPeerTarget {
     force_want_block: bool,
     force_want_have: bool,
     connection_ready: Option<oneshot::Receiver<()>>,
+    /// Resolves when the peer says on its own stream that it lacks the blocks.
+    refused: Option<oneshot::Receiver<()>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BitswapPeerFailureKind {
+    /// The peer answered that it lacks the blocks.
+    DontHave,
     ConnectionTimeout,
     ReadTimeout,
     Other,
@@ -7951,6 +7961,13 @@ impl BitswapProtocolFailure {
         }
     }
 
+    fn dont_have(detail: String) -> Self {
+        Self {
+            kind: BitswapPeerFailureKind::DontHave,
+            detail,
+        }
+    }
+
     fn read_timeout(detail: String) -> Self {
         Self {
             kind: BitswapPeerFailureKind::ReadTimeout,
@@ -8046,6 +8063,58 @@ impl BitswapDialContext {
 struct PendingIncomingBitswapResult {
     sent_at: Instant,
     sender: mpsc::UnboundedSender<BitswapFetchBatchResult>,
+    refusals: BitswapRefusals,
+}
+
+type PeerPresences = (PeerId, Vec<ReceivedBlockPresence>);
+
+/// The peers one fetch asks, and which of the wanted blocks each has not yet
+/// said it lacks.
+#[derive(Clone, Default)]
+struct BitswapRefusals(Arc<std::sync::Mutex<HashMap<PeerId, BitswapRefusal>>>);
+
+struct BitswapRefusal {
+    missing: BTreeSet<Cid>,
+    all_refused: Option<oneshot::Sender<()>>,
+}
+
+impl BitswapRefusals {
+    fn peers(&self) -> std::sync::MutexGuard<'_, HashMap<PeerId, BitswapRefusal>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Resolves once `peer` has said DONT_HAVE for every one of `cids`.
+    fn ask(&self, peer: PeerId, cids: &[Cid]) -> oneshot::Receiver<()> {
+        let (all_refused, refused) = oneshot::channel();
+        self.peers().insert(
+            peer,
+            BitswapRefusal {
+                missing: cids.iter().copied().collect(),
+                all_refused: Some(all_refused),
+            },
+        );
+        refused
+    }
+
+    /// Takes in what `peer` says of one block. False when this fetch never
+    /// asked that peer.
+    fn note(&self, peer: PeerId, presence: &ReceivedBlockPresence) -> bool {
+        let mut peers = self.peers();
+        let Some(refusal) = peers.get_mut(&peer) else {
+            return false;
+        };
+        if presence.type_pb == BLOCK_PRESENCE_DONT_HAVE
+            && refusal.missing.remove(&presence.cid)
+            && refusal.missing.is_empty()
+        {
+            if let Some(all_refused) = refusal.all_refused.take() {
+                let _ = all_refused.send(());
+            }
+        }
+        true
+    }
 }
 
 struct HeldPreconnectWaiter {
@@ -8079,12 +8148,20 @@ struct ConnectionErrorBackoff {
 }
 
 impl SharedBitswapClient {
+    #[cfg(test)]
     async fn spawn() -> Result<Self> {
+        Self::spawn_with(SetAside::default()).await
+    }
+
+    /// `set_aside` is told of the peers that answer.
+    async fn spawn_with(set_aside: SetAside) -> Result<Self> {
         let swarm = build_bitswap_swarm().await?;
         let mut control = swarm.behaviour().stream.new_control();
         let incoming = accept_bitswap_streams(&mut control)?;
         let (commands, receiver) = mpsc::channel(64);
-        tokio::spawn(run_shared_bitswap_swarm(swarm, control, incoming, receiver));
+        tokio::spawn(run_shared_bitswap_swarm(
+            swarm, control, incoming, receiver, set_aside,
+        ));
         Ok(Self { commands })
     }
 
@@ -8286,9 +8363,15 @@ struct BitswapRequestTimeouts {
 async fn read_incoming_bitswap_stream(
     peer: PeerId,
     mut stream: Libp2pStream,
+    presences: mpsc::Sender<PeerPresences>,
 ) -> IncomingBitswapRead {
-    let (result, elapsed_ms, timed_out) =
-        read_incoming_bitswap_blocks(&mut stream, BITSWAP_INCOMING_STREAM_READ_TIMEOUT).await;
+    let (result, elapsed_ms, timed_out) = read_incoming_bitswap_blocks(
+        &mut stream,
+        peer,
+        &presences,
+        BITSWAP_INCOMING_STREAM_READ_TIMEOUT,
+    )
+    .await;
     IncomingBitswapRead {
         peer,
         stream,
@@ -8298,22 +8381,45 @@ async fn read_incoming_bitswap_stream(
     }
 }
 
+/// Reads until a message carries blocks, passing on each message's presences
+/// as it arrives. A stream that carried presences and then went quiet or closed
+/// has not failed: it answered.
 async fn read_incoming_bitswap_blocks<T>(
     stream: &mut T,
+    peer: PeerId,
+    presences: &mpsc::Sender<PeerPresences>,
     read_timeout: Duration,
 ) -> (io::Result<Vec<ReceivedBitswapBlock>>, u128, bool)
 where
     T: AsyncRead + Unpin,
 {
     let started = Instant::now();
-    match timeout(read_timeout, read_bitswap_blocks(stream)).await {
-        Ok(result) => (result, started.elapsed().as_millis(), false),
+    let mut told = false;
+    let read = timeout(read_timeout, async {
+        for _ in 0..4 {
+            let response = read_bitswap_response_once(stream).await?;
+            if !response.block_presences.is_empty() {
+                told = true;
+                let _ = presences.send((peer, response.block_presences)).await;
+            }
+            if !response.blocks.is_empty() {
+                return Ok(response.blocks);
+            }
+        }
+        Ok(Vec::new())
+    })
+    .await;
+    let elapsed_ms = started.elapsed().as_millis();
+    match read {
+        Ok(Ok(blocks)) => (Ok(blocks), elapsed_ms, false),
+        _ if told => (Ok(Vec::new()), elapsed_ms, false),
+        Ok(Err(err)) => (Err(err), elapsed_ms, false),
         Err(_) => (
             Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "incoming bitswap stream read timed out",
             )),
-            started.elapsed().as_millis(),
+            elapsed_ms,
             true,
         ),
     }
@@ -8324,8 +8430,10 @@ async fn run_shared_bitswap_swarm(
     control: StreamControl,
     incoming: Vec<IncomingStreams>,
     mut commands: mpsc::Receiver<BitswapCommand>,
+    set_aside: SetAside,
 ) {
     let mut incoming = select_all(incoming);
+    let (presences_tx, mut presences) = mpsc::channel(MAX_PENDING_INCOMING_BITSWAP_READS);
     let mut fetches = FuturesUnordered::<BoxFuture<'static, Vec<Cid>>>::new();
     let mut incoming_reads = FuturesUnordered::<BoxFuture<'static, IncomingBitswapRead>>::new();
     let mut pending_incoming = HashMap::<Cid, Vec<PendingIncomingBitswapResult>>::new();
@@ -8512,11 +8620,13 @@ async fn run_shared_bitswap_swarm(
                 let cid_summary =
                     tracing::enabled!(tracing::Level::INFO).then(|| format_cids(&cids));
                 let (incoming_result, incoming_results) = mpsc::unbounded_channel();
+                let refusals = BitswapRefusals::default();
                 for cid in &cids {
                     pending_incoming.entry(*cid).or_default().push(
                         PendingIncomingBitswapResult {
                             sent_at: command.sent_at,
                             sender: incoming_result.clone(),
+                            refusals: refusals.clone(),
                         },
                     );
                     *pending_counts.entry(*cid).or_default() += 1;
@@ -8599,7 +8709,9 @@ async fn run_shared_bitswap_swarm(
                     } else {
                         continue;
                     };
+                    let refused = refusals.ask(peer.id, &cids);
                     peer_targets.push(BitswapPeerTarget {
+                        refused: Some(refused),
                         id: peer.id,
                         addrs: peer.addrs,
                         candidate_index,
@@ -8690,6 +8802,7 @@ async fn run_shared_bitswap_swarm(
                 }
 
                 let control = control.clone();
+                let set_aside = set_aside.clone();
                 let fetch_cids = cids.clone();
                 let Some(mut respond) = command.respond else {
                     tracing::info!(
@@ -8714,6 +8827,7 @@ async fn run_shared_bitswap_swarm(
                             incoming_results,
                             dial_errors,
                             peer_transports,
+                            set_aside,
                         ) => Some(result),
                         _ = respond.closed() => None,
                     };
@@ -8757,7 +8871,21 @@ async fn run_shared_bitswap_swarm(
                     );
                     continue;
                 }
-                incoming_reads.push(read_incoming_bitswap_stream(peer, stream).boxed());
+                incoming_reads.push(
+                    read_incoming_bitswap_stream(peer, stream, presences_tx.clone()).boxed(),
+                );
+            }
+            Some((peer, told)) = presences.recv() => {
+                // Only what was asked of this peer counts: the rest is read and dropped.
+                let mut asked = false;
+                for presence in told {
+                    for waiter in pending_incoming.get(&presence.cid).into_iter().flatten() {
+                        asked |= waiter.refusals.note(peer, &presence);
+                    }
+                }
+                if asked {
+                    set_aside.answered(&peer.to_string());
+                }
             }
             Some(mut incoming_read) = incoming_reads.next(), if !incoming_reads.is_empty() => {
                 match incoming_read.result {
@@ -8771,6 +8899,7 @@ async fn run_shared_bitswap_swarm(
                                 result.source_transport = source_transport;
                                 result.source_addr = source_addr.clone();
                                 result.delivery = "incoming";
+                                set_aside.answered(&incoming_read.peer.to_string());
                                 let block_len = result.requested_block.len();
                                 let batch_result = BitswapFetchBatchResult {
                                     requested_blocks: HashMap::from([(cid, result.requested_block)]),
@@ -10894,10 +11023,11 @@ async fn fetch_bitswap_batch_with_incoming_streams(
     incoming_results: mpsc::UnboundedReceiver<BitswapFetchBatchResult>,
     dial_errors: DialErrorLog,
     peer_transports: PeerTransportLog,
+    set_aside: SetAside,
 ) -> Result<BitswapFetchBatchResult> {
     let incoming_cids = cids.clone();
     tokio::select! {
-        result = fetch_bitswap_batch_over_outgoing_streams(control, peers, cids, dial_errors, peer_transports) => result,
+        result = fetch_bitswap_batch_over_outgoing_streams(control, peers, cids, dial_errors, peer_transports, set_aside) => result,
         incoming = collect_incoming_bitswap_batch(incoming_cids, incoming_results) => incoming,
     }
 }
@@ -10993,6 +11123,7 @@ async fn fetch_bitswap_batch_over_outgoing_streams(
     cids: Vec<Cid>,
     dial_errors: DialErrorLog,
     peer_transports: PeerTransportLog,
+    set_aside: SetAside,
 ) -> Result<BitswapFetchBatchResult> {
     let mut attempts = FuturesUnordered::new();
     let has_multiple_peers = peers.len() > 1;
@@ -11033,8 +11164,18 @@ async fn fetch_bitswap_batch_over_outgoing_streams(
     let mut failures = Vec::new();
     while let Some(result) = attempts.next().await {
         match result {
-            Ok(data) => return Ok(data),
-            Err(err) => failures.push(err),
+            Ok(data) => {
+                if let Some(peer) = data.source_peer {
+                    set_aside.answered(&peer.to_string());
+                }
+                return Ok(data);
+            }
+            Err(err) => {
+                if err.kind == BitswapPeerFailureKind::DontHave {
+                    set_aside.answered(&err.id.to_string());
+                }
+                failures.push(err);
+            }
         }
     }
 
@@ -11148,6 +11289,7 @@ async fn request_bitswap_blocks_after_connection(
         skip_want_have,
         force_want_block,
         force_want_have,
+        refused,
     } = peer;
 
     let attempt_started = Instant::now();
@@ -11259,7 +11401,7 @@ async fn request_bitswap_blocks_after_connection(
         }
     }
     cancel_trace.set_stage("requesting_blocks");
-    let result = request_bitswap_blocks(
+    let request = request_bitswap_blocks(
         control,
         cids,
         BitswapOutgoingStreamRequest {
@@ -11270,8 +11412,22 @@ async fn request_bitswap_blocks_after_connection(
             want_have_probe_trace,
             peer_transports,
         },
-    )
-    .await;
+    );
+    let result = tokio::select! {
+        biased;
+        result = request => result,
+        // The DONT_HAVE came on a stream of the peer's own.
+        Ok(()) = async {
+            match refused {
+                Some(refused) => refused.await,
+                None => std::future::pending().await,
+            }
+        } => Err(BitswapPeerFailure {
+            id: peer_id,
+            kind: BitswapPeerFailureKind::DontHave,
+            detail: format!("{peer_id}: peer returned DONT_HAVE"),
+        }),
+    };
     match &result {
         Ok(result) => {
             let requested_bytes = result
@@ -11325,6 +11481,7 @@ fn bitswap_peer_failure_kind_label(kind: BitswapPeerFailureKind) -> &'static str
     match kind {
         BitswapPeerFailureKind::ConnectionTimeout => "connection_timeout",
         BitswapPeerFailureKind::ReadTimeout => "read_timeout",
+        BitswapPeerFailureKind::DontHave => "dont_have",
         BitswapPeerFailureKind::Other => "other",
     }
 }
@@ -11395,9 +11552,12 @@ async fn request_bitswap_blocks(
                     });
                 }
                 Err(WantHaveFailure::TryOtherProtocols(err)) => {
-                    let read_timed_out = err.kind == BitswapPeerFailureKind::ReadTimeout;
+                    let answered_or_silent = matches!(
+                        err.kind,
+                        BitswapPeerFailureKind::ReadTimeout | BitswapPeerFailureKind::DontHave
+                    );
                     failures.push(err);
-                    if read_timed_out {
+                    if answered_or_silent {
                         break;
                     }
                     continue;
@@ -11430,18 +11590,21 @@ async fn request_bitswap_blocks(
                 });
             }
             Err(err) => {
-                let read_timed_out = err.kind == BitswapPeerFailureKind::ReadTimeout;
+                let answered_or_silent = matches!(
+                    err.kind,
+                    BitswapPeerFailureKind::ReadTimeout | BitswapPeerFailureKind::DontHave
+                );
                 failures.push(err);
-                if read_timed_out {
+                if answered_or_silent {
                     break;
                 }
             }
         }
     }
-    let kind = if failures
-        .iter()
-        .any(|failure| failure.kind == BitswapPeerFailureKind::ReadTimeout)
-    {
+    let has = |kind| failures.iter().any(|failure| failure.kind == kind);
+    let kind = if has(BitswapPeerFailureKind::DontHave) {
+        BitswapPeerFailureKind::DontHave
+    } else if has(BitswapPeerFailureKind::ReadTimeout) {
         BitswapPeerFailureKind::ReadTimeout
     } else {
         BitswapPeerFailureKind::Other
@@ -11610,7 +11773,7 @@ where
             elapsed_ms = started.elapsed().as_millis()
         );
         return Err(WantHaveFailure::PeerDoesNotHave(
-            BitswapProtocolFailure::other(format!("{protocol_name}: peer returned DONT_HAVE")),
+            BitswapProtocolFailure::dont_have(format!("{protocol_name}: peer returned DONT_HAVE")),
         ));
     }
     tracing::info!(
@@ -11694,8 +11857,14 @@ where
             "{protocol_name}: write failed: {err}"
         )));
     }
-    let blocks = match timeout(stream_read_timeout, read_bitswap_blocks(stream)).await {
-        Ok(Ok(blocks)) => blocks,
+    let answer = timeout(stream_read_timeout, read_bitswap_answer(stream, cids)).await;
+    let blocks = match answer {
+        Ok(Ok(BitswapAnswer::Blocks(blocks))) => blocks,
+        Ok(Ok(BitswapAnswer::DontHave)) => {
+            return Err(BitswapProtocolFailure::dont_have(format!(
+                "{protocol_name}: peer returned DONT_HAVE"
+            )))
+        }
         Ok(Err(err)) => {
             return Err(BitswapProtocolFailure::other(format!(
                 "{protocol_name}: read failed: {err}"
@@ -11799,17 +11968,28 @@ fn bitswap_want_message_with_type(
     }
 }
 
-async fn read_bitswap_blocks<T>(io: &mut T) -> io::Result<Vec<ReceivedBitswapBlock>>
+/// What a peer said to a want for blocks on the stream it was asked on.
+enum BitswapAnswer {
+    Blocks(Vec<ReceivedBitswapBlock>),
+    DontHave,
+}
+
+async fn read_bitswap_answer<T>(io: &mut T, wanted: &[Cid]) -> io::Result<BitswapAnswer>
 where
     T: AsyncRead + Unpin,
 {
+    let mut missing = wanted.iter().copied().collect::<BTreeSet<_>>();
     for _ in 0..4 {
         let response = read_bitswap_response_once(io).await?;
         if !response.blocks.is_empty() {
-            return Ok(response.blocks);
+            return Ok(BitswapAnswer::Blocks(response.blocks));
+        }
+        missing.retain(|cid| !response.has_presence(cid, BLOCK_PRESENCE_DONT_HAVE));
+        if missing.is_empty() {
+            return Ok(BitswapAnswer::DontHave);
         }
     }
-    Ok(Vec::new())
+    Ok(BitswapAnswer::Blocks(Vec::new()))
 }
 
 async fn read_bitswap_response<T>(io: &mut T) -> io::Result<BitswapResponse>
@@ -13362,7 +13542,13 @@ mod bitswap_tests {
         let mut control = swarm.behaviour().stream.new_control();
         let incoming = accept_bitswap_streams(&mut control).unwrap();
         let (commands, receiver) = mpsc::channel(1);
-        let task = tokio::spawn(run_shared_bitswap_swarm(swarm, control, incoming, receiver));
+        let task = tokio::spawn(run_shared_bitswap_swarm(
+            swarm,
+            control,
+            incoming,
+            receiver,
+            SetAside::default(),
+        ));
 
         drop(commands);
 
@@ -13375,8 +13561,13 @@ mod bitswap_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn incoming_bitswap_stream_reads_are_bounded() {
         let mut stream = PendingReadStream;
-        let (result, elapsed_ms, timed_out) =
-            read_incoming_bitswap_blocks(&mut stream, Duration::from_millis(10)).await;
+        let (result, elapsed_ms, timed_out) = read_incoming_bitswap_blocks(
+            &mut stream,
+            PeerId::random(),
+            &mpsc::channel(1).0,
+            Duration::from_millis(10),
+        )
+        .await;
 
         assert!(timed_out);
         let Err(err) = result else {
@@ -18624,7 +18815,7 @@ mod bitswap_tests {
             connection_timeout_peers: Vec::new(),
         };
 
-        retriever.mark_bitswap_timeout_peers(&cid, &err, 1);
+        retriever.mark_bitswap_timeout_peers(&cid, &err, 1, Instant::now());
 
         assert_ne!(retriever.set_aside.standing(peer), Standing::Open);
     }
@@ -18647,7 +18838,7 @@ mod bitswap_tests {
             connection_timeout_peers: Vec::new(),
         };
 
-        retriever.mark_bitswap_timeout_peers(&cid, &err, peers.len());
+        retriever.mark_bitswap_timeout_peers(&cid, &err, peers.len(), Instant::now());
 
         for peer in peers {
             assert_eq!(retriever.set_aside.standing(peer), Standing::Open);
@@ -19679,6 +19870,246 @@ mod bitswap_tests {
         });
 
         (peer_id, addr, swarm_task, stream_task, want_seen_rx)
+    }
+
+    /// Where a stand-in peer writes its DONT_HAVE.
+    #[derive(Clone, Copy, PartialEq)]
+    enum AnswersOn {
+        ItsOwnStream,
+        OurStream,
+    }
+
+    fn presence_message(cids: &[Cid], type_pb: i32) -> Vec<u8> {
+        BitswapMessage {
+            block_presences: cids
+                .iter()
+                .map(|cid| BlockPresence {
+                    cid: cid.to_bytes(),
+                    type_pb,
+                    tokens: Vec::new(),
+                })
+                .collect(),
+            ..BitswapMessage::default()
+        }
+        .encode_to_vec()
+    }
+
+    fn block_message(cids: &[(Cid, &[u8])]) -> Vec<u8> {
+        BitswapMessage {
+            payload: cids
+                .iter()
+                .map(|(cid, data)| BlockPayload {
+                    prefix: bitswap_payload_prefix(cid),
+                    data: data.to_vec(),
+                    tokens: Vec::new(),
+                })
+                .collect(),
+            ..BitswapMessage::default()
+        }
+        .encode_to_vec()
+    }
+
+    /// A peer that reads one want, writes `messages` with a pause before each,
+    /// and then keeps both streams open without a word.
+    async fn spawn_answering_bitswap_peer(
+        on: AnswersOn,
+        messages: Vec<(Duration, Vec<u8>)>,
+    ) -> (PeerId, Multiaddr, Vec<tokio::task::JoinHandle<()>>) {
+        let mut swarm = build_test_stream_swarm();
+        let peer_id = *swarm.local_peer_id();
+        let mut control = swarm.behaviour().new_control();
+        let mut incoming = control
+            .accept(StreamProtocol::new("/ipfs/bitswap/1.2.0"))
+            .unwrap();
+        swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let addr = loop {
+            if let libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } =
+                swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
+        let swarm_task = tokio::spawn(async move {
+            loop {
+                let _ = swarm.select_next_some().await;
+            }
+        });
+        let stream_task = tokio::spawn(async move {
+            let (remote, mut theirs) = incoming.next().await.unwrap();
+            read_length_prefixed(&mut theirs, 4096).await.unwrap();
+            let mut own = match on {
+                AnswersOn::ItsOwnStream => Some(
+                    control
+                        .open_stream(remote, StreamProtocol::new("/ipfs/bitswap/1.2.0"))
+                        .await
+                        .unwrap(),
+                ),
+                AnswersOn::OurStream => None,
+            };
+            for (pause, message) in messages {
+                tokio::time::sleep(pause).await;
+                let stream = own.as_mut().unwrap_or(&mut theirs);
+                let _ = write_length_prefixed(stream, &message).await;
+                let _ = stream.flush().await;
+            }
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+        (peer_id, addr, vec![swarm_task, stream_task])
+    }
+
+    fn build_test_stream_swarm() -> libp2p::Swarm<libp2p_stream::Behaviour> {
+        SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                (tls::Config::new, noise::Config::new),
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|_| libp2p_stream::Behaviour::new())
+            .unwrap()
+            .build()
+    }
+
+    async fn a_dont_have_ends_the_attempt(on: AnswersOn) {
+        let data = b"a block the first peer says it lacks";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        let (lacking, lacking_addr, lacking_tasks) = spawn_answering_bitswap_peer(
+            on,
+            vec![(
+                Duration::ZERO,
+                presence_message(&[cid], BLOCK_PRESENCE_DONT_HAVE),
+            )],
+        )
+        .await;
+        let (good, good_addr, good_swarm, good_stream) =
+            spawn_local_bitswap_peer(cid, data.to_vec()).await;
+        let (endpoint, routing_task) = spawn_sequence_delegated_response(vec![
+            format!(r#"{{"Providers":[{{"ID":"{lacking}","Addrs":["{lacking_addr}"]}}]}}"#),
+            format!(r#"{{"Providers":[{{"ID":"{good}","Addrs":["{good_addr}"]}}]}}"#),
+        ])
+        .await;
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new(endpoint),
+            store,
+        );
+
+        let started = Instant::now();
+        let (block, _) = tokio::time::timeout(
+            Duration::from_secs(20),
+            retriever.fetch_block_with_source(&cid),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+        assert_eq!(block.data(), data);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "a DONT_HAVE was waited past: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            retriever.set_aside.standing(&lacking.to_string()),
+            Standing::Open
+        );
+        good_stream.abort();
+        good_swarm.abort();
+        routing_task.abort();
+        lacking_tasks.iter().for_each(|task| task.abort());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dont_have_on_the_peers_own_stream_ends_its_part_at_once() {
+        a_dont_have_ends_the_attempt(AnswersOn::ItsOwnStream).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dont_have_on_our_stream_ends_its_part_at_once() {
+        a_dont_have_ends_the_attempt(AnswersOn::OurStream).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dont_have_nobody_asked_for_changes_nothing() {
+        let data = b"a block that follows a flood about other blocks";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        let others: Vec<Cid> = (0..2000u32)
+            .map(|n| orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, &n.to_le_bytes()))
+            .collect();
+        let (peer, addr, tasks) = spawn_answering_bitswap_peer(
+            AnswersOn::ItsOwnStream,
+            vec![
+                (
+                    Duration::ZERO,
+                    presence_message(&others, BLOCK_PRESENCE_DONT_HAVE),
+                ),
+                (Duration::from_millis(200), block_message(&[(cid, data)])),
+            ],
+        )
+        .await;
+        let client = SharedBitswapClient::spawn().await.unwrap();
+
+        let result = client
+            .fetch(
+                cid,
+                vec![BitswapPeer {
+                    id: peer,
+                    addrs: vec![addr],
+                    skip_want_have: true,
+                    force_want_block: false,
+                    force_want_have: false,
+                }],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(result.requested_block, data);
+        tasks.iter().for_each(|task| task.abort());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_dont_have_for_part_of_a_batch_leaves_the_peer_asked_for_the_rest() {
+        let first_data = b"first block of a batch";
+        let second_data = b"second block of a batch";
+        let first = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, first_data);
+        let second = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, second_data);
+        let (peer, addr, tasks) = spawn_answering_bitswap_peer(
+            AnswersOn::ItsOwnStream,
+            vec![
+                (
+                    Duration::ZERO,
+                    presence_message(&[first], BLOCK_PRESENCE_DONT_HAVE),
+                ),
+                (
+                    Duration::from_millis(200),
+                    block_message(&[(first, first_data), (second, second_data)]),
+                ),
+            ],
+        )
+        .await;
+        let client = SharedBitswapClient::spawn().await.unwrap();
+
+        let result = client
+            .fetch_many(
+                vec![first, second],
+                vec![BitswapPeer {
+                    id: peer,
+                    addrs: vec![addr],
+                    skip_want_have: true,
+                    force_want_block: false,
+                    force_want_have: false,
+                }],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(result.requested_blocks.len(), 2);
+        tasks.iter().for_each(|task| task.abort());
     }
 
     async fn spawn_sequence_delegated_response(
