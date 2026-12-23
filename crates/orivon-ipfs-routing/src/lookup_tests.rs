@@ -8,7 +8,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 const WANTED: &str = "bafybeiaql2jo3fu5b7c4lmpoi5drh5sam7yt652shwdgwbky4o7uw33u2u";
 const ANOTHER: &str = "bafkreics6j5mseetgvdogstccj7zi7jypg53q5r6pco4u734nxhajujt3i";
-const PROVIDER: &str = "{\"Providers\":[{\"Schema\":\"peer\",\"Addrs\":[\"/dns/example.com/tcp/443/https\"]}]}";
+const PROVIDER: &str =
+    "{\"Providers\":[{\"Schema\":\"peer\",\"Addrs\":[\"/dns/example.com/tcp/443/https\"]}]}";
 
 fn wanted() -> Cid {
     WANTED.parse().unwrap()
@@ -105,4 +106,105 @@ async fn every_service_answering_none_is_nobody_at_once() {
 
     assert!(providers.is_empty());
     assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// Two peers a build without WebSocket cannot dial, as one directory names them.
+const UNDIALABLE: &str = "{\"Providers\":[{\"Schema\":\"peer\",\"ID\":\"a\",\"Addrs\":[\"/dns4/a.example/tcp/443/wss\"]},{\"Schema\":\"peer\",\"ID\":\"b\",\"Addrs\":[\"/dns4/b.example/tcp/443/wss\"]}]}";
+
+fn names_a_server(providers: &[Provider]) -> bool {
+    providers
+        .iter()
+        .any(|provider| !provider.http_urls.is_empty())
+}
+
+#[tokio::test]
+async fn an_answer_of_peers_this_build_cannot_dial_waits_for_the_other_directory() {
+    let (partial, _partial) = serve(UNDIALABLE, 1, Duration::ZERO).await;
+    let (full, _full) = serve(PROVIDER, 1, Duration::from_millis(1500)).await;
+
+    let providers = DelegatedRoutingClient::with_endpoints(vec![partial, full])
+        .with_transports(Transports::TCP_ONLY)
+        .providers(&wanted())
+        .await
+        .unwrap();
+
+    assert!(names_a_server(&providers), "{providers:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn directories_that_name_nobody_dialable_leave_the_walk_to_answer() {
+    let (partial, _partial) = serve(UNDIALABLE, 1, Duration::ZERO).await;
+    let (peer, addr, dht_task) = spawn_local_dht_provider(wanted()).await;
+    let dht = LightDhtClient::new(vec![format!("{addr}/p2p/{peer}")])
+        .with_query_timeout(Duration::from_secs(5))
+        .with_max_providers(1);
+    let delegated = DelegatedRoutingClient::new(partial).with_transports(Transports::TCP_ONLY);
+    let delegated = DelegatedRoutingClient {
+        endpoints: vec![
+            delegated.endpoints[0].clone(),
+            delegated.endpoints[0].clone(),
+        ],
+        ..delegated
+    };
+
+    let providers = AutoRoutingClient::new(delegated, dht)
+        .providers(&wanted())
+        .await
+        .unwrap();
+
+    assert!(Transports::TCP_ONLY.any_usable(&providers), "{providers:?}");
+    dht_task.abort();
+}
+
+#[tokio::test]
+async fn a_good_first_answer_is_used_at_once_and_the_next_one_still_arrives() {
+    let (quick, _quick) = serve(PROVIDER, 1, Duration::ZERO).await;
+    let (slow, _slow) = serve(UNDIALABLE, 1, Duration::from_millis(1500)).await;
+    let routing =
+        ProviderRoutingClient::from(DelegatedRoutingClient::with_endpoints(vec![quick, slow]));
+    let started = Instant::now();
+
+    let lookup = routing.lookup(&wanted()).await.unwrap();
+
+    assert!(started.elapsed() < Duration::from_millis(1300));
+    assert_eq!(lookup.providers.len(), 1);
+    let mut later = lookup.later.unwrap();
+    assert_eq!(later.recv().await.unwrap().unwrap().len(), 2);
+}
+
+#[test]
+fn a_build_without_websocket_lacks_only_what_needs_one() {
+    for (addr, lacked) in [
+        ("/dns4/example.com/tcp/443/wss", true),
+        ("/dns4/example.com/tcp/443/tls/ws", true),
+        ("/ip4/127.0.0.1/udp/4001/quic-v1", true),
+        ("/ip4/127.0.0.1/tcp/4001", false),
+    ] {
+        assert_eq!(
+            Transports::TCP_ONLY.lacks(&addr.parse().unwrap()),
+            lacked,
+            "{addr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_server_named_beside_peers_it_cannot_dial_is_used_at_once() {
+    let (first, _first) = serve(
+        "{\"Providers\":[{\"Schema\":\"peer\",\"ID\":\"a\",\"Addrs\":[\"/dns4/a.example/tcp/443/wss\"]},{\"Schema\":\"peer\",\"ID\":\"b\",\"Addrs\":[\"/dns4/b.example/tcp/443/https\"]}]}",
+        1,
+        Duration::ZERO,
+    )
+    .await;
+    let (silent, _silent) = serve("", 0, Duration::ZERO).await;
+    let started = Instant::now();
+
+    let providers = DelegatedRoutingClient::with_endpoints(vec![first, silent])
+        .with_transports(Transports::TCP_ONLY)
+        .providers(&wanted())
+        .await
+        .unwrap();
+
+    assert!(names_a_server(&providers), "{providers:?}");
+    assert!(started.elapsed() < Duration::from_millis(500));
 }
