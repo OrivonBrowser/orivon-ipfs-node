@@ -309,6 +309,11 @@ const ENABLE_BITSWAP_DIRECT_IP_PROVIDER_CANDIDATES_ONLY_ENV: &str =
     "ORIVON_IPFS_ENABLE_BITSWAP_DIRECT_IP_PROVIDER_CANDIDATES_ONLY";
 const BITSWAP_DNS_PREFETCH_CONCURRENCY: usize = 8;
 const BITSWAP_DNS_LOOKUP_TIMEOUT_MS_ENV: &str = "ORIVON_IPFS_BITSWAP_DNS_LOOKUP_TIMEOUT_MS";
+/// How long one name of a Bitswap provider may take to look up: past a new
+/// connection to the resolver with round trips of 600 ms. Where the resolver is
+/// dropped, a fetch waited 20 s here for a provider while others had addresses.
+/// 0 in the variable above takes the limit off.
+const BITSWAP_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 const BITSWAP_DNS_EXPANSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_BITSWAP_DNS_EXPANSION_CACHE_ENTRIES: usize = 128;
 const ENABLE_BITSWAP_DNS_EXPANSION_CACHE_ENV: &str =
@@ -7324,10 +7329,11 @@ fn bitswap_dns_lookup_timeout() -> Option<Duration> {
 }
 
 fn bitswap_dns_lookup_timeout_from_env_value(value: Option<&str>) -> Option<Duration> {
-    value
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .map(Duration::from_millis)
+    match value.and_then(|value| value.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(millis) => Some(Duration::from_millis(millis)),
+        None => Some(BITSWAP_DNS_LOOKUP_TIMEOUT),
+    }
 }
 
 fn bitswap_dominant_session_peer_mode() -> Option<DominantSessionPeerMode> {
@@ -16395,9 +16401,13 @@ mod bitswap_tests {
 
     #[test]
     fn bitswap_dns_lookup_timeout_env_value_parses_optional_override() {
-        assert_eq!(bitswap_dns_lookup_timeout_from_env_value(None), None);
+        for unset in [None, Some("bad")] {
+            assert_eq!(
+                bitswap_dns_lookup_timeout_from_env_value(unset),
+                Some(BITSWAP_DNS_LOOKUP_TIMEOUT)
+            );
+        }
         assert_eq!(bitswap_dns_lookup_timeout_from_env_value(Some("0")), None);
-        assert_eq!(bitswap_dns_lookup_timeout_from_env_value(Some("bad")), None);
         assert_eq!(
             bitswap_dns_lookup_timeout_from_env_value(Some("250")),
             Some(Duration::from_millis(250))
