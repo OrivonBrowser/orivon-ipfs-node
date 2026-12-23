@@ -599,6 +599,31 @@ async fn hosts_named_later_are_asked_beside_first_hosts_that_stay_silent() {
     );
 }
 
+/// The first answer is a peer that lets nobody in, as the network's often is.
+#[tokio::test]
+async fn a_server_named_later_is_asked_at_once_where_only_peers_were_named() {
+    let silent = serve(|_, _| Answer::Hang).await;
+    let holds = serve(|line, _| block_asked_for(line)).await;
+    let peer = format!(
+        r#"{{"Providers":[{{"Schema":"peer","ID":"{}","Addrs":["/ip4/127.0.0.1/tcp/{}"]}}]}}"#,
+        libp2p::PeerId::random(),
+        silent.addr.port()
+    );
+    let quick = quick_directory(peer.into_bytes()).await;
+    let slow = slow_directory(naming(&[&holds])).await;
+    let retriever = asking(&[&quick, &slow]);
+    let started = Instant::now();
+
+    let block = fetch(&retriever, FIRST).await.unwrap();
+
+    assert_eq!(block.data(), FIRST);
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn a_block_is_not_given_up_as_absent_while_a_directory_has_not_answered() {
     let refuses = refusing().await;

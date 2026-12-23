@@ -342,7 +342,8 @@ byte ranges fails at the 20 s silence limit as before. The block is checked agai
 (`crates/orivon-ipfs-namesys/src/pieces.rs`).
 
 Two hosts are asked at once only until one sends its headers; the other is dropped there. A server is
-never asked for a block it is still being asked for. A provider lookup that did not finish is not "none
+never asked for a block it is still being asked for. Where the lookup's first answer named peers alone, a server that a
+directory names after it is asked at once, beside them. A provider lookup that did not finish is not "none
 found": it is made once more, both ending within 30 s of the request. A raw block is answered within 35 s,
 with `503` and `Retry-After: 1` when the lookup did not finish or the block is still arriving; the
 transfer goes on, and the next request for the block joins it.
