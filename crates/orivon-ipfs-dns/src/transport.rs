@@ -26,6 +26,10 @@ const DIALS_AT_ONCE: usize = 8;
 /// DNS-over-HTTPS is dropped, Orivon asks it for 2.5 s before this computer's DNS, and then the
 /// server at the address given for its certificate, for up to 4 s.
 const STARTING_NAMES_WITHIN: Duration = Duration::from_secs(10);
+/// The start the other addresses of such a peer have over its `/dnsaddr` name. That name takes a
+/// DNS-over-HTTPS connection for each peer and walk, which the node's one thread feels, and is
+/// needed only once the peer has moved.
+const DNSADDR_AFTER: Duration = Duration::from_secs(3);
 
 pub struct Transport<T> {
     inner: Arc<Mutex<T>>,
@@ -116,13 +120,17 @@ where
         if !over_tcp(&addr) {
             return Err(TransportError::MultiaddrNotSupported(addr));
         }
-        let patience = match self.resolver.starts_from(&addr) {
-            true => STARTING_NAMES_WITHIN,
-            false => Duration::ZERO,
+        let (patience, wait) = match self.resolver.starts_from(&addr) {
+            None => (Duration::ZERO, Duration::ZERO),
+            Some(false) => (STARTING_NAMES_WITHIN, Duration::ZERO),
+            Some(true) => (STARTING_NAMES_WITHIN, DNSADDR_AFTER),
         };
         let limit = self.limit.map(|limit| limit + patience);
         let dial = dial_named(self.inner.clone(), self.resolver.clone(), addr, opts);
         Ok(async move {
+            if !wait.is_zero() {
+                tokio::time::sleep(wait).await;
+            }
             match limit {
                 None => dial.await,
                 Some(limit) => tokio::time::timeout(limit, dial)

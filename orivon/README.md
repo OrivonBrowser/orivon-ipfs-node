@@ -58,11 +58,11 @@ this build cannot dial one. A name can stand for any address, a private one too:
 the host to decide at each connection, as Orivon does.
 
 Each bootstrap peer known by a `/dnsaddr` name is listed (`DEFAULT_BOOTSTRAP_PEERS`) with the TCP addresses that name
-published as well, and is dialled at all of them. Four of those start with an ordinary name, which any DNS answers, so a
-network that drops `cloudflare-dns.com` keeps them; `/ip4/104.131.131.82/tcp/4001` and the addresses of the fifth need no
-lookup at all. What the bootstrap peers' names stood for earlier in the same run is dialled at once beside the new lookup,
-and in the light DHT those names may take 10 s before the 5 s a dial has: a host that asks one resolver after another, as
-Orivon does, can need 7.
+published as well. Those are dialled first, and the light DHT asks for the name only when they have not reached the peer
+in 3 s. Four of them start with an ordinary name, which any DNS answers, so a network that drops `cloudflare-dns.com`
+keeps them; `/ip4/104.131.131.82/tcp/4001` and the addresses of the fifth need no lookup at all. What the bootstrap peers'
+names stood for earlier in the same run is dialled at once beside the new lookup, and in the light DHT those names may
+take 10 s before the 5 s a dial has: a host that asks one resolver after another, as Orivon does, can need 7.
 
 ## Extra trusted roots
 
