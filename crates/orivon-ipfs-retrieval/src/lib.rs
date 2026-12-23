@@ -4784,9 +4784,7 @@ impl HttpRetriever {
         for mut recent in recent_peers {
             if let Some(existing) = peers.iter_mut().find(|peer| peer.id == recent.id) {
                 existing.addrs.append(&mut recent.addrs);
-                existing.addrs.sort_by_key(bitswap_addr_score);
-                existing.addrs.dedup();
-                existing.addrs.truncate(MAX_BITSWAP_ADDRS_PER_PEER);
+                keep_bitswap_peer_addrs(&mut existing.addrs);
             } else {
                 session_only_peers.push(recent);
             }
@@ -9854,9 +9852,7 @@ async fn bitswap_peers_with_quality_using_caches_with_options(
 
         if let Some(id) = peer_id {
             if !addrs.is_empty() {
-                addrs.sort_by_key(bitswap_addr_score);
-                addrs.dedup();
-                addrs.truncate(MAX_BITSWAP_ADDRS_PER_PEER);
+                keep_bitswap_peer_addrs(&mut addrs);
                 merge_bitswap_peer(&mut peers, id, addrs);
             }
         }
@@ -9926,9 +9922,7 @@ fn maybe_force_trusted_bitswap_want_have_probes_with_limit(
 fn merge_bitswap_peer(peers: &mut Vec<BitswapPeer>, id: PeerId, addrs: Vec<Multiaddr>) {
     if let Some(peer) = peers.iter_mut().find(|peer| peer.id == id) {
         peer.addrs.extend(addrs);
-        peer.addrs.sort_by_key(bitswap_addr_score);
-        peer.addrs.dedup();
-        peer.addrs.truncate(MAX_BITSWAP_ADDRS_PER_PEER);
+        keep_bitswap_peer_addrs(&mut peer.addrs);
     } else {
         peers.push(BitswapPeer {
             id,
@@ -9938,6 +9932,33 @@ fn merge_bitswap_peer(peers: &mut Vec<BitswapPeer>, id: PeerId, addrs: Vec<Multi
             force_want_have: false,
         });
     }
+}
+
+// A computer often has no route to one of the two IP families, and a provider may list that
+// family first. The addresses kept for a peer therefore hold one of each family it names, IPv4
+// ahead of IPv6 at the same score.
+fn keep_bitswap_peer_addrs(addrs: &mut Vec<Multiaddr>) {
+    addrs.sort_by_key(|addr| (bitswap_addr_score(addr), bitswap_addr_is_ipv6(addr)));
+    addrs.dedup();
+    if let Some(first) = addrs.first().map(bitswap_addr_is_ipv6) {
+        if let Some(other) = addrs
+            .iter()
+            .position(|addr| bitswap_addr_is_ipv6(addr) != first)
+        {
+            if other >= MAX_BITSWAP_ADDRS_PER_PEER {
+                addrs.swap(MAX_BITSWAP_ADDRS_PER_PEER - 1, other);
+            }
+        }
+    }
+    addrs.truncate(MAX_BITSWAP_ADDRS_PER_PEER);
+}
+
+/// A circuit address counts as the family of its relay.
+fn bitswap_addr_is_ipv6(addr: &Multiaddr) -> bool {
+    matches!(
+        addr.iter().next(),
+        Some(Protocol::Ip6(_) | Protocol::Dns6(_))
+    )
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -9974,10 +9995,14 @@ fn limited_interleaved_bitswap_dials_with_limit(
     peers: &[BitswapPeer],
     limit: usize,
 ) -> (Vec<BitswapDialAddress>, Vec<BitswapDialAddress>) {
-    let mut all_dials = interleaved_bitswap_dials(peers);
-    let split_at = limit.min(all_dials.len());
-    let suppressed_dials = all_dials.split_off(split_at);
-    (all_dials, suppressed_dials)
+    // Each IP family has its own `limit`: a dial to a family with no route fails at once, and
+    // must not take the place of an address that can be reached.
+    let mut family_counts = [0usize; 2];
+    interleaved_bitswap_dials(peers).into_iter().partition(|dial| {
+        let count = &mut family_counts[usize::from(bitswap_addr_is_ipv6(&dial.addr))];
+        *count += 1;
+        *count <= limit
+    })
 }
 
 fn format_bitswap_dial_addrs(dials: &[BitswapDialAddress]) -> String {
@@ -12959,6 +12984,113 @@ mod bitswap_tests {
                 "/ip4/127.0.0.1/tcp/2002",
             ]
         );
+    }
+
+    const FAMILY_TEST_PEERS: [&str; 5] = [
+        "12D3KooWLSFr3c4K1dxWavx5XFsUjeSXap3VPMuEbe28zeL5B1v3",
+        "12D3KooWGU3fJrHaWtRSWyrrzCpdgFX5bxbS69hqL1MSdKMGez12",
+        "12D3KooWNDpFqyse9kR7aZwgEzh4U1mL6Zz6jEuRNFXJxL5D2KPP",
+        "12D3KooWGtYkBAaqJMJEmywMxaCiNP7LCEFUAFiLEBASe232c2VH",
+        "12D3KooWEz1UxDYKUpyUmqM558Z1NVhehjdMzajBbA6GH3LBAPms",
+    ];
+
+    fn family_test_peer(id: PeerId, addrs: Vec<Multiaddr>) -> BitswapPeer {
+        BitswapPeer {
+            id,
+            addrs,
+            skip_want_have: false,
+            force_want_block: false,
+            force_want_have: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn kept_provider_addresses_hold_one_of_each_ip_family() {
+        let providers = vec![Provider::from_parts(
+            Some(FAMILY_TEST_PEERS[0].to_string()),
+            vec![
+                "/ip6/2001:db8::1/tcp/4001".to_string(),
+                "/ip6/2001:db8::2/tcp/4001".to_string(),
+                "/ip4/164.92.225.198/tcp/4001".to_string(),
+            ],
+        )
+        .unwrap()];
+
+        let peers = bitswap_peers(&providers).await;
+
+        assert_eq!(
+            peers[0]
+                .addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>(),
+            [
+                "/ip4/164.92.225.198/tcp/4001",
+                "/ip6/2001:db8::1/tcp/4001"
+            ]
+        );
+    }
+
+    #[test]
+    fn each_ip_family_has_its_own_dial_budget() {
+        let peers = FAMILY_TEST_PEERS
+            .iter()
+            .enumerate()
+            .map(|(index, peer)| {
+                family_test_peer(
+                    parse_peer_id(peer).unwrap(),
+                    vec![
+                        format!("/ip6/2001:db8::{}/tcp/4001", index + 1)
+                            .parse()
+                            .unwrap(),
+                        format!("/ip4/127.0.0.{}/tcp/4001", index + 1)
+                            .parse()
+                            .unwrap(),
+                    ],
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let (dials, _) = limited_interleaved_bitswap_dials_with_limit(
+            &peers,
+            MAX_BITSWAP_DIAL_ADDRS_PER_COMMAND,
+        );
+
+        assert_eq!(
+            dials
+                .iter()
+                .filter(|dial| bitswap_addr_family_label(&dial.addr) == "ip4")
+                .count(),
+            peers.len()
+        );
+    }
+
+    // On a computer with no IPv6 route every IPv6 dial fails at once, and a provider list
+    // that names IPv6 first must not leave the holder's IPv4 address undialled.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn block_arrives_when_every_peer_lists_a_dead_ipv6_address_first() {
+        let data = b"block behind an ipv6-first provider list";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        let (holder, holder_addr, swarm_task, stream_task) =
+            spawn_local_bitswap_peer(cid, data.to_vec()).await;
+        let dead_v6: Multiaddr = "/ip6/2001:db8::1/tcp/4001".parse().unwrap();
+        let mut peers = FAMILY_TEST_PEERS[..4]
+            .iter()
+            .map(|peer| {
+                family_test_peer(
+                    parse_peer_id(peer).unwrap(),
+                    vec![dead_v6.clone(), "/ip4/127.0.0.1/tcp/1".parse().unwrap()],
+                )
+            })
+            .collect::<Vec<_>>();
+        peers.push(family_test_peer(holder, vec![dead_v6, holder_addr]));
+        let client = SharedBitswapClient::spawn().await.unwrap();
+
+        let result = client.fetch(cid, peers).await.unwrap().unwrap();
+
+        assert_eq!(result.requested_block, data);
+        swarm_task.abort();
+        stream_task.abort();
     }
 
     #[test]
