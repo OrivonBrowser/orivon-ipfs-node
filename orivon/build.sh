@@ -2,7 +2,7 @@
 # Builds orivon-ipfs-gateway for wasm32-wasip2 (release) and transpiles it for Orivon's WASI host.
 #
 # Every path comes from an environment variable. Required:
-#   RUSTUP_HOME     a rustup install whose `stable` toolchain has the wasm32-wasip2 std
+#   RUSTUP_HOME     a rustup install whose RUST_TOOLCHAIN has the wasm32-wasip2 std
 #   CARGO_HOME      cargo's home (registry cache)
 #   WASI_SDK_PATH   wasi-sdk 34 or later: the C compiler for the dependencies that carry C (SQLite)
 #   ORIVON_JCO_DIR  an npm prefix with @bytecodealliance/jco-transpile@0.15.0 installed
@@ -11,8 +11,9 @@
 #   CARGO_TARGET_DIR  default <repository>/target
 #   OUT_DIR           default <repository>/dist
 #   CARGO_JOBS        default 2
+#   RUST_TOOLCHAIN    default stable; the published build names its version (.github/workflows/orivon-wasm.yml)
 #
-# Versions this was built and checked with: rustc 1.98.1 (stable), wasi-sdk 34,
+# Versions this was built and checked with: rustc 1.99.1, wasi-sdk 34,
 # wasmtime 49, jco-transpile 0.15.0 (jco 1.35.0), node 22 or later.
 set -eu
 
@@ -28,7 +29,7 @@ OUT_DIR="${OUT_DIR:-$REPO/dist}"
 CARGO_JOBS="${CARGO_JOBS:-2}"
 
 export CARGO_TARGET_DIR
-export PATH="$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
+export PATH="$RUSTUP_HOME/toolchains/${RUST_TOOLCHAIN:-stable}-x86_64-unknown-linux-gnu/bin:$PATH"
 export CC_wasm32_wasip2="$WASI_SDK_PATH/bin/clang"
 export AR_wasm32_wasip2="$WASI_SDK_PATH/bin/llvm-ar"
 # The published files must not carry the builder's directories: every local path is mapped to a

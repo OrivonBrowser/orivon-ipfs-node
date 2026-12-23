@@ -18,14 +18,16 @@ jobs:
       RUSTUP_HOME: /home/runner/.rustup
       CARGO_HOME: /home/runner/.cargo
       CARGO_JOBS: 4
+      # Named, never `stable`: the published build comes from the compiler the node was measured with.
+      RUST_TOOLCHAIN: 1.99.1
     steps:
       - name: Check out repository
         uses: actions/checkout@v6
 
       - name: Rust with the wasm32-wasip2 standard library
         run: |
-          rustup toolchain install stable --profile minimal --target wasm32-wasip2
-          rustc +stable --version
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --target wasm32-wasip2
+          rustc "+$RUST_TOOLCHAIN" --version
 
       - name: wasi-sdk 34
         run: |
@@ -48,7 +50,7 @@ jobs:
 
       - name: Checksums
         run: |
-          rustc +stable --version > build-info.txt
+          rustc "+$RUST_TOOLCHAIN" --version > build-info.txt
           (cd dist && find . -type f | sort | xargs sha256sum) | tee -a build-info.txt
 
       - name: Upload the build

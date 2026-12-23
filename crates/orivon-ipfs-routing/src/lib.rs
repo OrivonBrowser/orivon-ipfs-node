@@ -33,7 +33,11 @@ use url::Url;
 pub const DEFAULT_DELEGATED_ROUTER: &str = "https://delegated-ipfs.dev/routing/v1";
 pub const DEFAULT_DHT_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_MAX_DHT_PROVIDERS: usize = 32;
-const DEFAULT_DELEGATED_ROUTING_TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest a delegated lookup may go without a byte, and the longest it may
+/// take in all while bytes keep arriving. The second leaves the rest of a
+/// request's time for fetching the block.
+const DELEGATED_ROUTING_SILENCE: Duration = Duration::from_secs(15);
+const DELEGATED_ROUTING_CEILING: Duration = Duration::from_secs(20);
 const MAX_DELEGATED_ROUTING_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_DELEGATED_ROUTING_PROVIDERS: usize = 64;
 const STREAMING_DELEGATED_HTTP_PROVIDER_TARGET: usize = 3;
@@ -99,9 +103,40 @@ pub enum RoutingError {
     InvalidProviderUrl(String),
     #[error("dht: {0}")]
     Dht(String),
+    #[error("delegated router returned status {0}")]
+    Unanswered(u16),
+    #[error("dht: the walk ran out before it could tell")]
+    WalkUnfinished,
 }
 
 pub type Result<T> = std::result::Result<T, RoutingError>;
+
+/// A router that answers one of these has not said whether anybody has the
+/// content.
+fn status_is_unanswered(status: u16) -> bool {
+    status >= 500 || status == 408 || status == 429
+}
+
+impl RoutingError {
+    /// Whether the lookup did not finish, so that what it did not find may
+    /// still be there: nothing may answer or remember it as "nobody has it".
+    pub fn unfinished(&self) -> bool {
+        match self {
+            #[cfg(not(target_os = "wasi"))]
+            Self::Http(err) => err
+                .status()
+                .is_none_or(|status| status_is_unanswered(status.as_u16())),
+            #[cfg(target_os = "wasi")]
+            Self::Http(err) => !matches!(
+                err,
+                orivon_ipfs_namesys::wasi_http::WasiHttpError::InvalidUrl(_)
+                    | orivon_ipfs_namesys::wasi_http::WasiHttpError::TooLarge(_)
+            ),
+            Self::Dht(_) | Self::Unanswered(_) | Self::WalkUnfinished => true,
+            Self::InvalidResponse(_) | Self::InvalidProviderUrl(_) => false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Provider {
@@ -351,6 +386,10 @@ impl From<LightDhtClient> for ProviderRoutingClient {
 pub struct DelegatedRoutingClient {
     endpoints: Vec<String>,
     client: HttpClient,
+    #[cfg_attr(not(target_os = "wasi"), allow(dead_code))]
+    silence: Duration,
+    #[cfg_attr(not(target_os = "wasi"), allow(dead_code))]
+    ceiling: Duration,
 }
 
 impl Default for DelegatedRoutingClient {
@@ -379,8 +418,18 @@ impl DelegatedRoutingClient {
         }
         Self {
             endpoints,
-            client: timeout_http_client(DEFAULT_DELEGATED_ROUTING_TIMEOUT),
+            client: lookup_http_client(DELEGATED_ROUTING_SILENCE, DELEGATED_ROUTING_CEILING),
+            silence: DELEGATED_ROUTING_SILENCE,
+            ceiling: DELEGATED_ROUTING_CEILING,
         }
+    }
+
+    /// The longest a lookup may go without a byte, and take in all.
+    pub fn with_limits(mut self, silence: Duration, ceiling: Duration) -> Self {
+        self.client = lookup_http_client(silence, ceiling);
+        self.silence = silence;
+        self.ceiling = ceiling;
+        self
     }
 
     pub async fn providers(&self, cid: &Cid) -> Result<Vec<Provider>> {
@@ -402,6 +451,7 @@ impl DelegatedRoutingClient {
         let mut saw_provider_response = false;
         let mut saw_empty_response = false;
         let mut first_error = None;
+        let mut first_unfinished = None;
         let low_diversity_deadline = tokio::time::sleep(LOW_DIVERSITY_DELEGATED_MERGE_TIMEOUT);
         tokio::pin!(low_diversity_deadline);
         let mut waiting_for_low_diversity_merge = false;
@@ -435,6 +485,9 @@ impl DelegatedRoutingClient {
                     }
                 }
                 Ok(_) => saw_empty_response = true,
+                Err(err) if err.unfinished() => {
+                    first_unfinished.get_or_insert(err);
+                }
                 Err(err) => {
                     if first_error.is_none() {
                         first_error = Some(err);
@@ -445,6 +498,8 @@ impl DelegatedRoutingClient {
 
         if saw_provider_response {
             Ok(merged_providers)
+        } else if let Some(err) = first_unfinished {
+            Err(err)
         } else if saw_empty_response {
             Ok(Vec::new())
         } else {
@@ -564,13 +619,20 @@ impl DelegatedRoutingClient {
         let lookup_cid = delegated_lookup_cid(cid);
         let url = format!("{endpoint}/providers/{lookup_cid}");
         let result = async {
-            let response = orivon_ipfs_namesys::wasi_http::get(
-                &url,
-                &[("accept", "application/x-ndjson, application/json")],
-                DEFAULT_DELEGATED_ROUTING_TIMEOUT,
-                MAX_DELEGATED_ROUTING_RESPONSE_BYTES,
+            let response = tokio::time::timeout(
+                self.ceiling,
+                orivon_ipfs_namesys::wasi_http::get_while_moving(
+                    &url,
+                    &[("accept", "application/x-ndjson, application/json")],
+                    self.silence,
+                    MAX_DELEGATED_ROUTING_RESPONSE_BYTES,
+                ),
             )
-            .await?;
+            .await
+            .map_err(|_| orivon_ipfs_namesys::wasi_http::WasiHttpError::Timeout)??;
+            if status_is_unanswered(response.status) {
+                return Err(RoutingError::Unanswered(response.status));
+            }
             if response.status >= 400 {
                 return Err(RoutingError::InvalidResponse(format!(
                     "delegated router returned status {}",
@@ -730,6 +792,7 @@ impl AutoRoutingClient {
     /// dropped. An empty or failed answer waits for the other one; when both
     /// are empty or failed the result is what the DHT reported, or the
     /// delegated failure when the DHT found nothing wrong but the service did.
+    /// A walk that ran out does not undo a service that answered "none".
     async fn providers_with_stats(
         &self,
         cid: &Cid,
@@ -757,9 +820,17 @@ impl AutoRoutingClient {
             }
         }
         match (delegated_done, dht_done) {
+            (Some(delegated), Some(Err(RoutingError::WalkUnfinished)))
+                if !matches!(&delegated, Err(err) if err.unfinished()) =>
+            {
+                Ok(Vec::new())
+            }
             (Some(Err(delegated_err)), Some(Err(dht_err))) => Err(RoutingError::Dht(format!(
                 "delegated routing failed ({delegated_err}); light DHT failed ({dht_err})"
             ))),
+            (Some(Err(delegated_err)), Some(Ok(_))) if delegated_err.unfinished() => {
+                Err(delegated_err)
+            }
             (_, Some(dht_result)) => dht_result,
             (Some(delegated_result), None) => delegated_result,
             (None, None) => Ok(Vec::new()),
@@ -1032,6 +1103,10 @@ impl LightDhtClient {
             found,
             without_addresses,
         );
+        // Nobody answered, or time ran out: the walk has not shown there is nobody.
+        if providers.is_empty() && (ended == "deadline" || walk.successes == 0) {
+            return Err(RoutingError::WalkUnfinished);
+        }
         Ok(providers)
     }
 
@@ -2042,16 +2117,20 @@ fn http_url_from_multiaddr(addr: &str) -> Result<Option<Url>> {
 }
 
 #[cfg(not(target_os = "wasi"))]
-fn timeout_http_client(timeout: Duration) -> HttpClient {
-    reqwest::Client::builder()
-        .connect_timeout(timeout)
-        .timeout(timeout)
+fn lookup_http_client(silence: Duration, ceiling: Duration) -> HttpClient {
+    orivon_ipfs_namesys::extra_roots::reqwest_builder()
+        .connect_timeout(silence)
+        .read_timeout(silence)
+        .timeout(ceiling)
         .build()
         .expect("delegated routing HTTP client config is valid")
 }
 
 #[cfg(target_os = "wasi")]
-fn timeout_http_client(_timeout: Duration) -> HttpClient {}
+fn lookup_http_client(_silence: Duration, _ceiling: Duration) -> HttpClient {}
+
+#[cfg(test)]
+mod lookup_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3316,7 +3395,7 @@ mod tests {
         serde_ipld_dagcbor::to_vec(&Ipld::Map(map)).unwrap()
     }
 
-    async fn spawn_local_dht_provider(
+    pub(super) async fn spawn_local_dht_provider(
         cid: Cid,
     ) -> (PeerId, Multiaddr, tokio::task::JoinHandle<()>) {
         let mut swarm = build_local_dht_server().await;
@@ -3506,5 +3585,23 @@ mod tests {
     #[repr(i32)]
     enum TestValidityType {
         Eol = 0,
+    }
+
+    /// Alone in installing extra roots in this crate's tests: it changes what every client built after it trusts.
+    #[cfg(not(target_os = "wasi"))]
+    #[tokio::test]
+    async fn the_lookup_client_trusts_a_root_from_the_extra_roots_file() {
+        let server = orivon_ipfs_namesys::test_tls::TestServer::start().await;
+        let url = server.url("/");
+        let wait = Duration::from_secs(10);
+        let err = lookup_http_client(wait, wait).get(&url).send().await.unwrap_err();
+        assert!(orivon_ipfs_namesys::extra_roots::is_certificate_refusal(&err), "{err:?}");
+
+        let file = std::env::temp_dir().join(format!("routing-roots-{}.pem", std::process::id()));
+        std::fs::write(&file, &server.ca_pem).unwrap();
+        orivon_ipfs_namesys::extra_roots::install_from(&file);
+        let response = lookup_http_client(wait, wait).get(&url).send().await.unwrap();
+        assert_eq!(response.text().await.unwrap(), "ok");
+        std::fs::remove_file(&file).unwrap();
     }
 }

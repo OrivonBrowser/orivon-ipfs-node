@@ -57,9 +57,18 @@ The HTTP client (DNS-over-HTTPS, delegated routing, an HTTP provider) is a separ
 its host names through the host's own `ip-name-lookup`, and needs that and a TCP connect to the
 server it names.
 
+## Extra trusted roots
+
+Every TLS client trusts the list compiled into the node, and the certificates of `extra-roots.pem` in the folder of the
+`--db` file, when there is one: for a computer where an antivirus or a proxy inspects HTTPS, its root written there by
+whoever starts the node. PEM blocks, read once at start, at most 4 MiB and 2000 of them; an entry that is not a
+certificate is skipped and counted. Verification is otherwise unchanged. A refused certificate is its own error, and
+an HTTP server refused for one is passed over for 5 seconds, never longer as a server that is down is.
+
 ## Requests it answers
 
-- `GET`/`HEAD /health`: `ok`.
+- `GET`/`HEAD /health`: `ok`, with `x-orivon-node-extra-roots` and `-skipped` (see Extra trusted roots) and
+  `x-orivon-node-certificate-refusals`, the connections refused for their certificate since the start.
 - `GET`/`HEAD /ipfs/<cid>?format=raw`, or `Accept: application/vnd.ipld.raw`: the block's bytes,
   verified against the CID, `content-type: application/vnd.ipld.raw`, no UnixFS decoding; a path below
   the CID answers 400. `If-None-Match` of `"<cid>.raw"` answers 304 without fetching.
@@ -301,7 +310,7 @@ opaque key of 1 to 128 characters of `[A-Za-z0-9_-]`; anything else, or two of t
 - Without the header the block is fetched and served, and nothing is read from or kept in the store.
   Such requests never share an in-flight fetch either.
 - Shared across partitions, on purpose and short-lived: the provider cache (5 minutes, 30 seconds
-  for "none found"), the bad-provider list, the warm peers, and the connections. A caller that wants
+  for "none found"), the set-aside servers and peers (in memory only), the warm peers, and the connections. A caller that wants
   those unobservable has to account for them.
 - `blocks.db` carries a schema version in its `metadata` table. A database with another version is
   dropped and recreated; it is only a cache.
@@ -311,9 +320,17 @@ opaque key of 1 to 128 characters of `[A-Za-z0-9_-]`; anything else, or two of t
 ## Providers and routing
 
 An HTTP provider is read with `GET <provider>/ipfs/<cid>?format=raw` and `Accept: application/vnd.ipld.raw`:
-no redirects (a 3xx is a failure), a 2 MiB body limit, a 20 s timeout, the bytes checked against the CID
-before they are stored, and a failing provider is marked bad for a while. `http://` providers (an IP and
-port in the provider record) are read in plaintext; the CID check is what makes that safe.
+no redirects (a 3xx is a failure), a 2 MiB body limit, the bytes checked against the CID before they are
+stored. A provider is given up after 20 s with no headers or no further byte, or 120 s in all. One that
+sends wrong bytes is not asked again for ten minutes; one that fails to answer is set aside for seconds.
+`http://` providers (an IP and port in the provider record) are read in plaintext; the CID check is what
+makes that safe.
+
+Two hosts are asked at once only until one sends its headers; the other is dropped there. A server is
+never asked for a block it is still being asked for. A provider lookup that did not finish is not "none
+found": it is made once more, both ending within 30 s of the request. A raw block is answered within 35 s,
+with `503` and `Retry-After: 1` when the lookup did not finish or the block is still arriving; the
+transfer goes on, and the next request for the block joins it.
 
 The light DHT walks the Amino DHT from six bootstrap peers on a swarm of its own, built for the one
 lookup and dropped after it. The walk asks ten peers at a time, holds up to 64 connections and 32

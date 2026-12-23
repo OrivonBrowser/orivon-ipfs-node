@@ -15,6 +15,9 @@ use thiserror::Error;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+pub mod extra_roots;
+#[cfg(any(test, feature = "test-tls"))]
+pub mod test_tls;
 pub mod wasi_http;
 
 const DEFAULT_DELEGATED_ROUTER: &str = "https://delegated-ipfs.dev/routing/v1";
@@ -965,7 +968,7 @@ fn unquote_txt(input: &str) -> String {
 
 #[cfg(not(target_os = "wasi"))]
 fn timeout_http_client(timeout: Duration) -> HttpClient {
-    reqwest::Client::builder()
+    extra_roots::reqwest_builder()
         .connect_timeout(timeout)
         .timeout(timeout)
         .build()

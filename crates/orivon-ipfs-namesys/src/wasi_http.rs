@@ -15,8 +15,7 @@
 // pool (see vendor/tokio in this workspace), the same mechanism that already
 // makes bootstrap-peer DNS work for libp2p-dns.
 
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
@@ -25,8 +24,9 @@ use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
-use tokio_rustls::rustls::{ClientConfig, RootCertStore};
 use tokio_rustls::TlsConnector;
+
+use crate::extra_roots;
 
 #[derive(Debug, thiserror::Error)]
 pub enum WasiHttpError {
@@ -43,12 +43,17 @@ pub enum WasiHttpError {
     Connect(std::io::Error),
     #[error("tls handshake failed: {0}")]
     Tls(std::io::Error),
+    /// The server answered with a certificate that is not accepted.
+    #[error("tls certificate refused: {0}")]
+    Certificate(std::io::Error),
     #[error("http error: {0}")]
     Http(String),
     #[error("response exceeded {0} byte limit")]
     TooLarge(usize),
     #[error("request timed out")]
     Timeout,
+    #[error("response still arriving at the time limit")]
+    TooSlow,
 }
 
 #[derive(Debug)]
@@ -106,12 +111,76 @@ async fn get_with(
     }
 }
 
+/// Like `get`, limited by silence instead of by the whole transfer: the status
+/// and headers, and then each piece of the body, must arrive within `silence`.
+/// A caller that wants a limit on the whole puts one around this.
+pub async fn get_while_moving(
+    url: &str,
+    headers: &[(&str, &str)],
+    silence: Duration,
+    max_body_bytes: usize,
+) -> Result<WasiHttpResponse, WasiHttpError> {
+    while_moving(url, headers, silence, max_body_bytes, false, |_| {}).await
+}
+
+/// Like `get_while_moving`, and `http://` is accepted too, as for
+/// `get_allow_plaintext`. `on_head` sees the status once it is in.
+pub async fn get_allow_plaintext_while_moving(
+    url: &str,
+    headers: &[(&str, &str)],
+    silence: Duration,
+    max_body_bytes: usize,
+    on_head: impl FnOnce(u16),
+) -> Result<WasiHttpResponse, WasiHttpError> {
+    while_moving(url, headers, silence, max_body_bytes, true, on_head).await
+}
+
+async fn while_moving(
+    url: &str,
+    headers: &[(&str, &str)],
+    silence: Duration,
+    max_body_bytes: usize,
+    allow_plaintext: bool,
+    on_head: impl FnOnce(u16),
+) -> Result<WasiHttpResponse, WasiHttpError> {
+    let asked = Instant::now();
+    let response = tokio::time::timeout(silence, send(url, headers, allow_plaintext))
+        .await
+        .map_err(|_| WasiHttpError::Timeout)??;
+    let head = asked.elapsed();
+    on_head(response.status().as_u16());
+    let mut longest_gap = Duration::ZERO;
+    let read = read_response(response, max_body_bytes, Some((silence, &mut longest_gap))).await;
+    // How close a transfer came to being given up for silence.
+    tracing::debug!(
+        phase = "http_transfer",
+        url,
+        ok = read.is_ok(),
+        head_ms = head.as_millis(),
+        longest_gap_ms = longest_gap.as_millis(),
+        elapsed_ms = asked.elapsed().as_millis()
+    );
+    read
+}
+
 async fn get_inner(
     url: &str,
     headers: &[(&str, &str)],
     max_body_bytes: usize,
     allow_plaintext: bool,
 ) -> Result<WasiHttpResponse, WasiHttpError> {
+    let response = send(url, headers, allow_plaintext).await?;
+    read_response(response, max_body_bytes, None).await
+}
+
+/// The silence a body may keep, and the longest it kept.
+type Silence<'a> = Option<(Duration, &'a mut Duration)>;
+
+async fn send(
+    url: &str,
+    headers: &[(&str, &str)],
+    allow_plaintext: bool,
+) -> Result<hyper::Response<Incoming>, WasiHttpError> {
     let uri: hyper::Uri = url
         .parse()
         .map_err(|_| WasiHttpError::InvalidUrl(url.to_string()))?;
@@ -156,19 +225,25 @@ async fn get_inner(
         .map_err(WasiHttpError::Connect)?;
 
     if tls {
-        let connector = TlsConnector::from(tls_client_config());
+        let connector = TlsConnector::from(extra_roots::client_config());
         let server_name = ServerName::try_from(host.clone())
             .map_err(|_| WasiHttpError::InvalidUrl(url.to_string()))?;
         let tls_stream = connector
             .connect(server_name, tcp)
             .await
-            .map_err(WasiHttpError::Tls)?;
+            .map_err(|err| {
+                if extra_roots::is_certificate_refusal(&err) {
+                    extra_roots::note_refusal();
+                    WasiHttpError::Certificate(err)
+                } else {
+                    WasiHttpError::Tls(err)
+                }
+            })?;
         request_over(
             TokioIo::new(tls_stream),
             &host_header,
             path_and_query,
             headers,
-            max_body_bytes,
         )
         .await
     } else {
@@ -177,7 +252,6 @@ async fn get_inner(
             &host_header,
             path_and_query,
             headers,
-            max_body_bytes,
         )
         .await
     }
@@ -188,8 +262,7 @@ async fn request_over<I>(
     host_header: &str,
     path_and_query: String,
     headers: &[(&str, &str)],
-    max_body_bytes: usize,
-) -> Result<WasiHttpResponse, WasiHttpError>
+) -> Result<hyper::Response<Incoming>, WasiHttpError>
 where
     I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
 {
@@ -218,13 +291,20 @@ where
         .body(http_body_util::Empty::<bytes::Bytes>::new())
         .map_err(|err| WasiHttpError::Http(err.to_string()))?;
 
-    let response = sender
+    sender
         .send_request(request)
         .await
-        .map_err(|err| WasiHttpError::Http(err.to_string()))?;
+        .map_err(|err| WasiHttpError::Http(err.to_string()))
+}
+
+async fn read_response(
+    response: hyper::Response<Incoming>,
+    max_body_bytes: usize,
+    silence: Silence<'_>,
+) -> Result<WasiHttpResponse, WasiHttpError> {
     let status = response.status().as_u16();
     let response_headers = response.headers().clone();
-    let body = read_body_limited(response.into_body(), max_body_bytes).await?;
+    let body = read_body_limited(response.into_body(), max_body_bytes, silence).await?;
 
     Ok(WasiHttpResponse {
         status,
@@ -236,9 +316,20 @@ where
 async fn read_body_limited(
     mut body: Incoming,
     max_bytes: usize,
+    mut silence: Silence<'_>,
 ) -> Result<Vec<u8>, WasiHttpError> {
     let mut collected = Vec::new();
-    while let Some(frame) = body.frame().await {
+    loop {
+        let next = match silence.as_mut() {
+            Some((allowed, longest)) => {
+                let waited = Instant::now();
+                let next = tokio::time::timeout(*allowed, body.frame()).await;
+                **longest = (**longest).max(waited.elapsed());
+                next.map_err(|_| WasiHttpError::Timeout)?
+            }
+            None => body.frame().await,
+        };
+        let Some(frame) = next else { break };
         let frame = frame.map_err(|err| WasiHttpError::Http(err.to_string()))?;
         if let Some(chunk) = frame.data_ref() {
             if collected.len().saturating_add(chunk.len()) > max_bytes {
@@ -248,27 +339,6 @@ async fn read_body_limited(
         }
     }
     Ok(collected)
-}
-
-fn tls_client_config() -> Arc<ClientConfig> {
-    static CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
-    CONFIG
-        .get_or_init(|| {
-            // Only the "ring" crypto-provider feature is enabled below (no
-            // aws-lc-rs in this dependency graph), so there is no ambiguity
-            // for rustls to resolve on its own -- but install it explicitly
-            // so a future added dependency can't introduce one and panic
-            // this call site instead of failing to compile.
-            let _ = tokio_rustls::rustls::crypto::ring::default_provider().install_default();
-            let mut roots = RootCertStore::empty();
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            Arc::new(
-                ClientConfig::builder()
-                    .with_root_certificates(roots)
-                    .with_no_client_auth(),
-            )
-        })
-        .clone()
 }
 
 #[cfg(test)]
