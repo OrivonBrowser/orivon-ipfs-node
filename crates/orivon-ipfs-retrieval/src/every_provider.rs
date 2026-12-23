@@ -1,0 +1,239 @@
+//! What is asked for a block beyond the providers a lookup first named: the
+//! ones its directories named later, and, once all have failed, everybody.
+
+use std::collections::HashSet;
+
+use orivon_ipfs_routing::{merge_provider_lists, Answers, RoutingError};
+
+use super::*;
+
+/// How long the providers first named may be silent before the ones named
+/// later are asked beside them.
+const LATER_PROVIDERS_AFTER: Duration = Duration::from_secs(3);
+
+/// `providers` with those the directories of this ask have named since.
+pub(super) fn with_later_providers(providers: &[Provider]) -> Vec<Provider> {
+    let later = NETWORK_ASK
+        .try_with(|ask| ask.later.borrow().clone())
+        .unwrap_or_default();
+    joined(providers.to_vec(), later)
+}
+
+fn joined(known: Vec<Provider>, more: Vec<Provider>) -> Vec<Provider> {
+    merge_provider_lists(known.clone(), more).unwrap_or(known)
+}
+
+/// The part of `providers` this build can dial and `tried` did not name.
+fn untried(providers: &[Provider], tried: &[Provider]) -> Vec<Provider> {
+    let urls: HashSet<&Url> = tried.iter().flat_map(|p| &p.http_urls).collect();
+    let addrs: HashSet<(&Option<String>, &String)> = tried
+        .iter()
+        .flat_map(|p| p.addrs.iter().map(move |addr| (&p.id, addr)))
+        .collect();
+    providers
+        .iter()
+        .filter_map(|provider| {
+            let new = provider
+                .addrs
+                .iter()
+                .filter(|addr| !addrs.contains(&(&provider.id, *addr)))
+                .cloned()
+                .collect();
+            let mut new = Provider::from_parts(provider.id.clone(), new).ok()?;
+            new.http_urls.retain(|url| !urls.contains(url));
+            Transports::BUILD.usable(&new).then_some(new)
+        })
+        .collect()
+}
+
+/// Ends the task it holds when it goes.
+struct Walk(tokio::task::JoinHandle<Answers>);
+
+impl Drop for Walk {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl HttpRetriever {
+    /// The routing's answer for `cid`, or a lookup left unfinished at the
+    /// request's deadline for one. What its directories say afterwards joins
+    /// the providers known for the block.
+    pub(super) async fn lookup(
+        &self,
+        cid: &Cid,
+    ) -> std::result::Result<Vec<Provider>, RoutingError> {
+        let lookup = self.routing.lookup(cid);
+        let Ok(ask) = NETWORK_ASK.try_with(Arc::clone) else {
+            return Ok(lookup.await?.providers);
+        };
+        let found = timeout(
+            ask.lookup_by.saturating_duration_since(Instant::now()),
+            lookup,
+        )
+        .await
+        .unwrap_or(Err(RoutingError::WalkUnfinished))?;
+        if let Some(mut later) = found.later {
+            let (retriever, cid) = (self.clone(), *cid);
+            tokio::spawn(
+                async move {
+                    while let Some(answer) = later.recv().await {
+                        let Ok(more) = answer else { continue };
+                        if let Ok(Some(known)) = retriever.cached_providers(&cid) {
+                            let _ = retriever.cache_providers(&cid, &joined(known, more.clone()));
+                        }
+                        ask.later
+                            .send_modify(|all| *all = joined(std::mem::take(all), more));
+                    }
+                }
+                .in_current_span(),
+            );
+        }
+        Ok(found.providers)
+    }
+
+    /// Fetches from `providers`; should they be silent, the ones named later
+    /// are asked beside them.
+    pub(super) async fn fetch_from_known_providers(
+        &self,
+        cid: &Cid,
+        providers: &[Provider],
+        context: Option<RetrievalRequestContext>,
+    ) -> Result<(Block, RetrievalSource)> {
+        let first = self.fetch_from_providers_with_source(cid, providers, context.clone());
+        let Ok(mut later) = NETWORK_ASK.try_with(|ask| ask.later.subscribe()) else {
+            return first.await;
+        };
+        let beside = async {
+            tokio::time::sleep(LATER_PROVIDERS_AFTER).await;
+            let new = loop {
+                let new = untried(&later.borrow_and_update(), providers);
+                if !new.is_empty() && !self.receiving.contains(cid) {
+                    break new;
+                }
+                tokio::select! {
+                    changed = later.changed() => if changed.is_err() {
+                        std::future::pending::<()>().await;
+                    },
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                }
+            };
+            tracing::info!(phase = "later_providers_asked", cid = %cid, provider_count = new.len());
+            self.fetch_from_providers_with_source(cid, &new, context.clone())
+                .await
+        };
+        tokio::pin!(first, beside);
+        tokio::select! {
+            result = &mut first => result,
+            result = &mut beside => match result {
+                Ok(fetched) => Ok(fetched),
+                Err(_) => first.await,
+            },
+        }
+    }
+
+    /// Every provider of `providers` failed with `err`: asks every directory
+    /// and the network, and tries what was not tried. The directories' answers
+    /// are not held back for the walk.
+    pub(super) async fn fetch_after_every_provider_failed(
+        &self,
+        cid: &Cid,
+        providers: Vec<Provider>,
+        context: Option<RetrievalRequestContext>,
+        err: RetrievalError,
+    ) -> Result<(Block, RetrievalSource)> {
+        let timeout_peer_count = bitswap_timeout_peers(&err).len();
+        let connection_timeout_peer_count = bitswap_connection_timeout_peers(&err).len();
+        let request_timeout = is_bitswap_request_timeout(&err);
+        tracing::info!(
+            phase = if timeout_peer_count > 0 || request_timeout {
+                "provider_refresh_after_timeout"
+            } else {
+                "provider_refresh_after_failure"
+            },
+            cid = %cid,
+            timeout_peer_count,
+            connection_timeout_peer_count,
+            request_timeout,
+            initial_error = %err
+        );
+        let started = Instant::now();
+        let until = NETWORK_ASK
+            .try_with(|ask| ask.lookup_by)
+            .unwrap_or_else(|_| started + LOOKUPS_WITHIN);
+        let routing = self.routing.clone();
+        let wanted = *cid;
+        let mut walk = Walk(tokio::spawn(
+            async move { routing.network(&wanted, until).await }.in_current_span(),
+        ));
+        let mut tried = providers.clone();
+        let mut heard = false;
+        let mut failures = Vec::new();
+        for stage in ["directories", "network"] {
+            let answers = if stage == "directories" {
+                self.routing.directories(cid, until).await
+            } else {
+                (&mut walk.0).await.unwrap_or_else(|err| Answers {
+                    providers: Vec::new(),
+                    cut_short: Some(err.to_string()),
+                })
+            };
+            if answers.cut_short.is_some() {
+                let _ = NETWORK_ASK.try_with(|ask| ask.cut_short.store(true, Ordering::Relaxed));
+            }
+            heard |= !answers.providers.is_empty();
+            let known = with_later_providers(&joined(tried.clone(), answers.providers));
+            let new = untried(&known, &tried);
+            tracing::info!(
+                phase = "untried_providers",
+                cid = %cid,
+                stage,
+                provider_count = new.len(),
+                cut_short = answers.cut_short.as_deref().unwrap_or(""),
+                elapsed_ms = started.elapsed().as_millis()
+            );
+            if new.is_empty() {
+                continue;
+            }
+            self.cache_providers(cid, &known)?;
+            match self
+                .fetch_from_providers_with_source(cid, &new, context.clone())
+                .await
+            {
+                Ok(fetched) => return Ok(fetched),
+                Err(failure) => failures.push(failure.to_string()),
+            }
+            tried = known;
+        }
+        if !failures.is_empty() {
+            return Err(RetrievalError::Bitswap(format!(
+                "initial provider retrieval failed ({err}); untried provider retrieval failed ({})",
+                failures.join("; ")
+            )));
+        }
+        // Nobody new: those that timed out or never connected get one more go.
+        let timed_out = timeout_peer_count > 0 || request_timeout;
+        if !heard || !(timed_out || is_bitswap_connection_ready_failure(&err)) {
+            return Err(err);
+        }
+        tracing::info!(
+            phase = if request_timeout {
+                "provider_retry_after_request_timeout"
+            } else if timed_out {
+                "provider_retry_after_timeout"
+            } else {
+                "provider_retry_after_connection_timeout"
+            },
+            cid = %cid,
+            provider_count = providers.len(),
+            initial_error = %err
+        );
+        self.fetch_from_providers_with_source(cid, &providers, context)
+            .await
+            .map_err(|retry| {
+                RetrievalError::Bitswap(format!(
+                    "initial provider retrieval failed ({err}); same-provider retry failed ({retry})"
+                ))
+            })
+    }
+}

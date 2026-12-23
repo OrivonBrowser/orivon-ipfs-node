@@ -13,6 +13,7 @@ enum Answer {
     Drop,
     Status(u16, &'static str),
     Body(Vec<u8>),
+    Late(Duration, Vec<u8>),
 }
 
 struct Server {
@@ -50,6 +51,10 @@ async fn serve(answer: impl Fn(&str, u64) -> Answer + Send + Sync + 'static) -> 
                         Answer::Drop => return,
                         Answer::Status(status, header) => (status, header, Vec::new()),
                         Answer::Body(body) => (200, "", body),
+                        Answer::Late(after, body) => {
+                            tokio::time::sleep(after).await;
+                            (200, "", body)
+                        }
                     };
                 let head = format!(
                     "HTTP/1.1 {status} X\r\n{header}content-length: {}\r\nconnection: close\r\n\r\n",
@@ -506,5 +511,123 @@ async fn a_hanging_server_does_not_delay_the_other() {
 
     let started = Instant::now();
     assert_eq!(fetch(&retriever, FIRST).await.unwrap().data(), FIRST);
+    assert!(started.elapsed() < Duration::from_secs(2));
+}
+
+/// What a directory says when it names `servers`.
+fn naming(servers: &[&Server]) -> Vec<u8> {
+    let records: Vec<_> = servers
+        .iter()
+        .map(|server| {
+            format!(
+                r#"{{"Schema":"peer","Addrs":["/ip4/127.0.0.1/tcp/{}/http"]}}"#,
+                server.addr.port()
+            )
+        })
+        .collect();
+    format!(r#"{{"Providers":[{}]}}"#, records.join(",")).into_bytes()
+}
+
+fn asking(directories: &[&Server]) -> HttpRetriever {
+    let endpoints = directories
+        .iter()
+        .map(|directory| format!("http://{}/routing/v1", directory.addr));
+    HttpRetriever::new(
+        orivon_ipfs_routing::DelegatedRoutingClient::with_endpoints(endpoints),
+        memory(),
+    )
+}
+
+async fn refusing() -> Server {
+    serve(|_, _| Answer::Status(404, "")).await
+}
+
+/// A directory that answers with `body` once the other's answer has been used.
+async fn slow_directory(body: Vec<u8>) -> Server {
+    serve(move |_, _| Answer::Late(Duration::from_millis(1500), body.clone())).await
+}
+
+async fn quick_directory(body: Vec<u8>) -> Server {
+    serve(move |_, _| Answer::Body(body.clone())).await
+}
+
+#[tokio::test]
+async fn hosts_named_after_the_first_answers_hosts_all_refused_are_asked() {
+    let refuses = refusing().await;
+    let holds = serve(|line, _| block_asked_for(line)).await;
+    let quick = quick_directory(naming(&[&refuses])).await;
+    let slow = slow_directory(naming(&[&holds])).await;
+
+    let block = fetch(&asking(&[&quick, &slow]), FIRST).await.unwrap();
+
+    assert_eq!(block.data(), FIRST);
+}
+
+#[tokio::test]
+async fn a_directory_that_names_the_host_only_when_asked_again_is_heard() {
+    let refuses = refusing().await;
+    let holds = serve(|line, _| block_asked_for(line)).await;
+    let quick = quick_directory(naming(&[&refuses])).await;
+    let good = naming(&[&holds]);
+    let varies = serve(move |_, before| match before {
+        0 => Answer::Body(naming(&[])),
+        _ => Answer::Late(Duration::from_millis(1500), good.clone()),
+    })
+    .await;
+
+    let block = fetch(&asking(&[&quick, &varies]), FIRST).await.unwrap();
+
+    assert_eq!(block.data(), FIRST);
+}
+
+#[tokio::test]
+async fn hosts_named_later_are_asked_beside_first_hosts_that_stay_silent() {
+    let silent = serve(|_, _| Answer::Hang).await;
+    let holds = serve(|line, _| block_asked_for(line)).await;
+    let quick = quick_directory(naming(&[&silent])).await;
+    let slow = slow_directory(naming(&[&holds])).await;
+    let retriever = asking(&[&quick, &slow]);
+    let started = Instant::now();
+
+    let block = fetch(&retriever, FIRST).await.unwrap();
+
+    assert_eq!(block.data(), FIRST);
+    assert!(
+        started.elapsed() < Duration::from_secs(8),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_block_is_not_given_up_as_absent_while_a_directory_has_not_answered() {
+    let refuses = refusing().await;
+    let quick = quick_directory(naming(&[&refuses])).await;
+    let broken = serve(|_, _| Answer::Status(500, "")).await;
+
+    let failed = fetch(&asking(&[&quick, &broken]), FIRST).await;
+
+    // The words the gateway answers 503 and `Retry-After` for.
+    let failed = failed.unwrap_err().to_string();
+    assert!(
+        failed.contains("the provider lookup did not finish"),
+        "{failed}"
+    );
+}
+
+#[tokio::test]
+async fn a_block_nobody_has_is_given_up_at_once() {
+    let first = quick_directory(naming(&[])).await;
+    let second = quick_directory(naming(&[])).await;
+    let started = Instant::now();
+
+    let failed = fetch(&asking(&[&first, &second]), FIRST).await;
+
+    let failed = failed.unwrap_err().to_string();
+    assert!(
+        failed.contains("no HTTP-capable providers found"),
+        "{failed}"
+    );
+    assert!(!failed.contains("did not finish"), "{failed}");
     assert!(started.elapsed() < Duration::from_secs(2));
 }

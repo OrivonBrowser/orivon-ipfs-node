@@ -1,7 +1,4 @@
 use cid::Cid;
-use orivon_ipfs_namesys::{
-    ipns_dht_record_key, verify_ipns_record, IpnsRecord, IpnsResolver, NamesysError,
-};
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use libp2p::kad::{
@@ -11,6 +8,9 @@ use libp2p::kad::{
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{connection_limits, identify, noise, ping, yamux, Multiaddr, PeerId};
+use orivon_ipfs_namesys::{
+    ipns_dht_record_key, verify_ipns_record, IpnsRecord, IpnsResolver, NamesysError,
+};
 // The `libp2p` facade doesn't re-export `tcp`/`dns`/`tls` for ANY wasm32
 // target (see the Cargo.toml comment on the direct wasi dependencies
 // below); build_dht_swarm's wasi arm depends on libp2p-tcp/libp2p-dns
@@ -289,6 +289,11 @@ impl RoutingStatsHandle {
     }
 }
 
+mod answers;
+
+use answers::Gathering;
+pub use answers::{Answers, LaterAnswers, Lookup, Transports};
+
 #[derive(Debug, Clone)]
 pub enum ProviderRoutingClient {
     Offline,
@@ -303,14 +308,65 @@ pub enum ProviderRoutingClient {
 
 impl ProviderRoutingClient {
     pub async fn providers(&self, cid: &Cid) -> Result<Vec<Provider>> {
-        let providers = match self {
-            Self::Offline => Ok(Vec::new()),
-            Self::Delegated(client) => client.providers(cid).await,
-            Self::Auto(client) => client.providers(cid).await,
-            Self::LightDht(client) => client.providers(cid).await,
-            Self::Observed { inner, stats } => inner.providers_with_stats(cid, stats).await,
-        }?;
-        Ok(lab_drop_http_providers_for_cid(cid, providers))
+        Ok(self.lookup(cid).await?.providers)
+    }
+
+    /// The first answer good enough to fetch from, with whatever the
+    /// directories asked still have to say.
+    pub async fn lookup(&self, cid: &Cid) -> Result<Lookup> {
+        let mut lookup = match self {
+            Self::Offline => Lookup::default(),
+            Self::Delegated(client) => client.lookup(cid).await?,
+            Self::Auto(client) => client.lookup(cid, None).await?,
+            Self::LightDht(client) => client.providers(cid).await?.into(),
+            Self::Observed { inner, stats } => inner.lookup_with_stats(cid, stats).await?,
+        };
+        lookup.providers = lab_drop_http_providers_for_cid(cid, lookup.providers);
+        Ok(lookup)
+    }
+
+    /// Every directory's answer, joined: what is left to ask once the
+    /// providers a lookup named have all failed. The network is
+    /// [`Self::network`], so that neither waits for the other.
+    pub async fn directories(&self, cid: &Cid, until: Instant) -> Answers {
+        match self {
+            Self::Offline | Self::LightDht(_) => Answers::default(),
+            Self::Delegated(client) => client.every_answer(cid, until).await,
+            Self::Auto(client) => client.delegated.every_answer(cid, until).await,
+            Self::Observed { inner, stats } => {
+                stats.record_delegated_lookup();
+                let answers = Box::pin(inner.directories(cid, until)).await;
+                match &answers.cut_short {
+                    Some(_) => stats.record_delegated_error(),
+                    None => stats.record_delegated_result(answers.providers.len()),
+                }
+                answers.map(|providers| lab_drop_http_providers_for_cid(cid, providers))
+            }
+        }
+    }
+
+    /// What the network itself knows, asked of it alone.
+    pub async fn network(&self, cid: &Cid, until: Instant) -> Answers {
+        let dht = match self {
+            Self::Offline | Self::Delegated(_) => return Answers::default(),
+            Self::Auto(client) => &client.dht,
+            Self::LightDht(client) => client,
+            Self::Observed { inner, stats } => {
+                stats.record_dht_lookup();
+                let answers = Box::pin(inner.network(cid, until)).await;
+                match &answers.cut_short {
+                    Some(_) => stats.record_dht_error(),
+                    None => stats.record_dht_result(answers.providers.len()),
+                }
+                return answers.map(|providers| lab_drop_http_providers_for_cid(cid, providers));
+            }
+        };
+        let within = until.saturating_duration_since(Instant::now());
+        match tokio::time::timeout(within, dht.providers(cid)).await {
+            Ok(Ok(providers)) => providers.into(),
+            Ok(Err(err)) => Answers::cut_short(err.to_string()),
+            Err(_) => Answers::cut_short(RoutingError::WalkUnfinished.to_string()),
+        }
     }
 
     pub fn with_stats(self, stats: RoutingStatsHandle) -> Self {
@@ -323,19 +379,15 @@ impl ProviderRoutingClient {
         }
     }
 
-    async fn providers_with_stats(
-        &self,
-        cid: &Cid,
-        stats: &RoutingStatsHandle,
-    ) -> Result<Vec<Provider>> {
+    async fn lookup_with_stats(&self, cid: &Cid, stats: &RoutingStatsHandle) -> Result<Lookup> {
         match self {
-            Self::Offline => Ok(Vec::new()),
+            Self::Offline => Ok(Lookup::default()),
             Self::Delegated(client) => {
                 stats.record_delegated_lookup();
-                match client.providers(cid).await {
-                    Ok(providers) => {
-                        stats.record_delegated_result(providers.len());
-                        Ok(providers)
+                match client.lookup(cid).await {
+                    Ok(lookup) => {
+                        stats.record_delegated_result(lookup.providers.len());
+                        Ok(lookup)
                     }
                     Err(err) => {
                         stats.record_delegated_error();
@@ -343,13 +395,13 @@ impl ProviderRoutingClient {
                     }
                 }
             }
-            Self::Auto(client) => client.providers_with_stats(cid, Some(stats)).await,
+            Self::Auto(client) => client.lookup(cid, Some(stats)).await,
             Self::LightDht(client) => {
                 stats.record_dht_lookup();
                 match client.providers(cid).await {
                     Ok(providers) => {
                         stats.record_dht_result(providers.len());
-                        Ok(providers)
+                        Ok(providers.into())
                     }
                     Err(err) => {
                         stats.record_dht_error();
@@ -390,6 +442,7 @@ pub struct DelegatedRoutingClient {
     silence: Duration,
     #[cfg_attr(not(target_os = "wasi"), allow(dead_code))]
     ceiling: Duration,
+    transports: Transports,
 }
 
 impl Default for DelegatedRoutingClient {
@@ -421,7 +474,14 @@ impl DelegatedRoutingClient {
             client: lookup_http_client(DELEGATED_ROUTING_SILENCE, DELEGATED_ROUTING_CEILING),
             silence: DELEGATED_ROUTING_SILENCE,
             ceiling: DELEGATED_ROUTING_CEILING,
+            transports: Transports::BUILD,
         }
+    }
+
+    /// Judges answers by another build's transports than this one's.
+    pub fn with_transports(mut self, transports: Transports) -> Self {
+        self.transports = transports;
+        self
     }
 
     /// The longest a lookup may go without a byte, and take in all.
@@ -433,80 +493,28 @@ impl DelegatedRoutingClient {
     }
 
     pub async fn providers(&self, cid: &Cid) -> Result<Vec<Provider>> {
+        Ok(self.lookup(cid).await?.providers)
+    }
+
+    async fn lookup(&self, cid: &Cid) -> Result<Lookup> {
         if self.endpoints.len() == 1 {
-            if single_delegated_endpoint_self_hedge_enabled() {
-                return self
-                    .providers_from_single_endpoint_with_self_hedge(cid)
-                    .await;
-            }
-            return self.providers_from_endpoint(&self.endpoints[0], cid).await;
-        }
-
-        let mut queries = self
-            .endpoints
-            .iter()
-            .map(|endpoint| self.providers_from_endpoint(endpoint, cid))
-            .collect::<FuturesUnordered<_>>();
-        let mut merged_providers = Vec::new();
-        let mut saw_provider_response = false;
-        let mut saw_empty_response = false;
-        let mut first_error = None;
-        let mut first_unfinished = None;
-        let low_diversity_deadline = tokio::time::sleep(LOW_DIVERSITY_DELEGATED_MERGE_TIMEOUT);
-        tokio::pin!(low_diversity_deadline);
-        let mut waiting_for_low_diversity_merge = false;
-
-        loop {
-            let result = if waiting_for_low_diversity_merge {
-                tokio::select! {
-                    result = queries.next() => result,
-                    _ = &mut low_diversity_deadline => break,
-                }
+            let providers = if single_delegated_endpoint_self_hedge_enabled() {
+                self.providers_from_single_endpoint_with_self_hedge(cid)
+                    .await?
             } else {
-                queries.next().await
+                self.providers_from_endpoint(&self.endpoints[0], cid)
+                    .await?
             };
-            let Some(result) = result else {
-                break;
-            };
-            match result {
-                Ok(providers) if !providers.is_empty() => {
-                    saw_provider_response = true;
-                    merged_providers = merge_provider_lists(merged_providers, providers)?;
-                    if bitswap_provider_diversity(&merged_providers)
-                        >= MIN_DELEGATED_BITSWAP_PROVIDER_DIVERSITY
-                    {
-                        return Ok(merged_providers);
-                    }
-                    if !waiting_for_low_diversity_merge {
-                        waiting_for_low_diversity_merge = true;
-                        low_diversity_deadline.as_mut().reset(
-                            tokio::time::Instant::now() + LOW_DIVERSITY_DELEGATED_MERGE_TIMEOUT,
-                        );
-                    }
-                }
-                Ok(_) => saw_empty_response = true,
-                Err(err) if err.unfinished() => {
-                    first_unfinished.get_or_insert(err);
-                }
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
-                }
-            }
+            return Ok(providers.into());
         }
+        let mut gathering = Gathering::start(self, cid);
+        gathering.enough().await?;
+        let providers = gathering.outcome()?;
+        Ok(gathering.lookup(providers))
+    }
 
-        if saw_provider_response {
-            Ok(merged_providers)
-        } else if let Some(err) = first_unfinished {
-            Err(err)
-        } else if saw_empty_response {
-            Ok(Vec::new())
-        } else {
-            Err(first_error.unwrap_or_else(|| {
-                RoutingError::InvalidResponse("no delegated routing endpoints configured".into())
-            }))
-        }
+    async fn every_answer(&self, cid: &Cid, until: Instant) -> Answers {
+        Gathering::start(self, cid).all(until).await
     }
 
     async fn providers_from_single_endpoint_with_self_hedge(
@@ -784,40 +792,66 @@ impl AutoRoutingClient {
     }
 
     pub async fn providers(&self, cid: &Cid) -> Result<Vec<Provider>> {
-        self.providers_with_stats(cid, None).await
+        Ok(self.lookup(cid, None).await?.providers)
     }
 
     /// Asks the delegated routing service and the light DHT at the same time.
-    /// The first non-empty answer is the result and the other lookup is
-    /// dropped. An empty or failed answer waits for the other one; when both
-    /// are empty or failed the result is what the DHT reported, or the
-    /// delegated failure when the DHT found nothing wrong but the service did.
-    /// A walk that ran out does not undo a service that answered "none".
-    async fn providers_with_stats(
-        &self,
-        cid: &Cid,
-        stats: Option<&RoutingStatsHandle>,
-    ) -> Result<Vec<Provider>> {
-        let delegated_arm = self.delegated_lookup(cid, stats);
-        let dht_arm = self.dht_lookup(cid, stats);
-        tokio::pin!(delegated_arm, dht_arm);
+    /// The first answer naming a provider this build can dial is the result and
+    /// the other lookup is dropped, though directories already asked are still
+    /// heard. Any other answer waits for the other one; when neither names one,
+    /// both are joined, and when both are empty or failed the result is what the
+    /// DHT reported, or the delegated failure when the DHT found nothing wrong
+    /// but the service did. A walk that ran out does not undo a service that
+    /// answered "none".
+    async fn lookup(&self, cid: &Cid, stats: Option<&RoutingStatsHandle>) -> Result<Lookup> {
+        let transports = self.delegated.transports;
+        let mut gathering = Gathering::start(&self.delegated, cid);
         let mut delegated_done: Option<Result<Vec<Provider>>> = None;
         let mut dht_done: Option<Result<Vec<Provider>>> = None;
-        while delegated_done.is_none() || dht_done.is_none() {
-            tokio::select! {
-                result = &mut delegated_arm, if delegated_done.is_none() => {
-                    match result {
-                        Ok(providers) if !providers.is_empty() => return Ok(providers),
-                        other => delegated_done = Some(other),
+        let mut found = None;
+        {
+            let delegated_arm = self.delegated_lookup(cid, &mut gathering, stats);
+            let dht_arm = self.dht_lookup(cid, stats);
+            tokio::pin!(delegated_arm, dht_arm);
+            while delegated_done.is_none() || dht_done.is_none() {
+                tokio::select! {
+                    result = &mut delegated_arm, if delegated_done.is_none() => {
+                        match result {
+                            Ok(providers) if transports.any_usable(&providers) => {
+                                found = Some((providers, false));
+                                break;
+                            }
+                            other => delegated_done = Some(other),
+                        }
                     }
-                }
-                result = &mut dht_arm, if dht_done.is_none() => {
-                    match result {
-                        Ok(providers) if !providers.is_empty() => return Ok(providers),
-                        other => dht_done = Some(other),
+                    result = &mut dht_arm, if dht_done.is_none() => {
+                        match result {
+                            Ok(providers) if transports.any_usable(&providers) => {
+                                found = Some((providers, true));
+                                break;
+                            }
+                            other => dht_done = Some(other),
+                        }
                     }
                 }
             }
+        }
+        if let Some((mut providers, from_dht)) = found {
+            if from_dht {
+                let heard = match delegated_done {
+                    Some(Ok(heard)) => heard,
+                    _ => gathering.heard(),
+                };
+                providers = merge_provider_lists(providers, heard)?;
+            }
+            return Ok(gathering.lookup(providers));
+        }
+        let mut held = Vec::new();
+        for answer in [&delegated_done, &dht_done].into_iter().flatten().flatten() {
+            held = merge_provider_lists(held, answer.clone())?;
+        }
+        if !held.is_empty() {
+            return Ok(gathering.lookup(held));
         }
         match (delegated_done, dht_done) {
             (Some(delegated), Some(Err(RoutingError::WalkUnfinished)))
@@ -835,17 +869,23 @@ impl AutoRoutingClient {
             (Some(delegated_result), None) => delegated_result,
             (None, None) => Ok(Vec::new()),
         }
+        .map(|providers| gathering.lookup(providers))
     }
 
     async fn delegated_lookup(
         &self,
         cid: &Cid,
+        gathering: &mut Gathering,
         stats: Option<&RoutingStatsHandle>,
     ) -> Result<Vec<Provider>> {
         if let Some(stats) = stats {
             stats.record_delegated_lookup();
         }
-        match self.delegated.providers(cid).await {
+        let answer = match gathering.enough().await {
+            Ok(()) => gathering.outcome(),
+            Err(err) => Err(err),
+        };
+        match answer {
             Ok(providers) if !providers.is_empty() => {
                 if let Some(stats) = stats {
                     stats.record_delegated_result(providers.len());
@@ -1238,7 +1278,7 @@ fn bitswap_provider_diversity(providers: &[Provider]) -> usize {
         .len()
 }
 
-fn merge_provider_lists(
+pub fn merge_provider_lists(
     mut primary: Vec<Provider>,
     secondary: Vec<Provider>,
 ) -> Result<Vec<Provider>> {
@@ -2157,7 +2197,11 @@ mod tests {
             .iter()
             .filter(|addr| addr.starts_with("/ip4/"))
             .collect();
-        assert_eq!(literal.len(), 1, "one literal-address fallback for hosts with no DNS");
+        assert_eq!(
+            literal.len(),
+            1,
+            "one literal-address fallback for hosts with no DNS"
+        );
     }
 
     #[test]
@@ -2440,7 +2484,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn auto_routing_starts_both_lookups_and_the_delegated_answer_wins_while_the_dht_is_stuck() {
+    async fn auto_routing_starts_both_lookups_and_the_delegated_answer_wins_while_the_dht_is_stuck()
+    {
         let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
         let (endpoint, delegated_task) = spawn_delegated_response(
             r#"{"Providers":[{"ID":"peer-a","Addrs":["/ip4/127.0.0.1/tcp/4101"]}]}"#,
@@ -2482,13 +2527,12 @@ mod tests {
         let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
         let (dht_peer, dht_addr, dht_task) = spawn_local_dht_provider(cid).await;
         let dht_peer_string = dht_peer.to_string();
-        let (endpoint, delegated_task, _requests) = spawn_sequence_delegated_responses_with_delays(
-            vec![(
+        let (endpoint, delegated_task, _requests) =
+            spawn_sequence_delegated_responses_with_delays(vec![(
                 r#"{"Providers":[{"ID":"slow-peer","Addrs":["/ip4/127.0.0.1/tcp/4101"]}]}"#,
                 Duration::from_secs(20),
-            )],
-        )
-        .await;
+            )])
+            .await;
         let stats = RoutingStatsHandle::default();
         let dht = LightDhtClient::new(vec![format!("{dht_addr}/p2p/{dht_peer}")])
             .with_query_timeout(Duration::from_secs(5))
@@ -3594,13 +3638,24 @@ mod tests {
         let server = orivon_ipfs_namesys::test_tls::TestServer::start().await;
         let url = server.url("/");
         let wait = Duration::from_secs(10);
-        let err = lookup_http_client(wait, wait).get(&url).send().await.unwrap_err();
-        assert!(orivon_ipfs_namesys::extra_roots::is_certificate_refusal(&err), "{err:?}");
+        let err = lookup_http_client(wait, wait)
+            .get(&url)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            orivon_ipfs_namesys::extra_roots::is_certificate_refusal(&err),
+            "{err:?}"
+        );
 
         let file = std::env::temp_dir().join(format!("routing-roots-{}.pem", std::process::id()));
         std::fs::write(&file, &server.ca_pem).unwrap();
         orivon_ipfs_namesys::extra_roots::install_from(&file);
-        let response = lookup_http_client(wait, wait).get(&url).send().await.unwrap();
+        let response = lookup_http_client(wait, wait)
+            .get(&url)
+            .send()
+            .await
+            .unwrap();
         assert_eq!(response.text().await.unwrap(), "ok");
         std::fs::remove_file(&file).unwrap();
     }

@@ -1,19 +1,10 @@
+mod every_provider;
 #[cfg(test)]
 mod outage_tests;
 mod set_aside;
+use every_provider::with_later_providers;
 
 use cid::Cid;
-use orivon_ipfs_core::{
-    block_data_range, verify_block, Block, BlockProvider, CoreError, Result as CoreResult,
-    CODEC_DAG_PB, DEFAULT_MAX_BLOCK_SIZE, HASH_IDENTITY, HASH_SHA2_256,
-};
-use orivon_ipfs_namesys::{CloudflareDohResolver, DnsTxtResolver};
-use orivon_ipfs_routing::{Provider, ProviderRoutingClient};
-use orivon_ipfs_store::{
-    BlockPartition, CachedProviderRecord, SqliteBlockStore, PROVIDER_CACHE_TTL,
-    PROVIDER_NEGATIVE_CACHE_TTL,
-};
-use set_aside::{SetAside, Standing};
 use futures::future::{join_all, BoxFuture, FutureExt, Shared};
 use futures::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use futures::stream::{select_all, FuturesUnordered};
@@ -25,6 +16,17 @@ use libp2p::multiaddr::Protocol;
 use libp2p::swarm::{NetworkBehaviour, Stream as Libp2pStream, SwarmEvent};
 use libp2p::StreamProtocol;
 use libp2p::{connection_limits, identify, noise, ping, yamux, Multiaddr, PeerId, Transport};
+use orivon_ipfs_core::{
+    block_data_range, verify_block, Block, BlockProvider, CoreError, Result as CoreResult,
+    CODEC_DAG_PB, DEFAULT_MAX_BLOCK_SIZE, HASH_IDENTITY, HASH_SHA2_256,
+};
+use orivon_ipfs_namesys::{CloudflareDohResolver, DnsTxtResolver};
+use orivon_ipfs_routing::{Provider, ProviderRoutingClient, Transports};
+use orivon_ipfs_store::{
+    BlockPartition, CachedProviderRecord, SqliteBlockStore, PROVIDER_CACHE_TTL,
+    PROVIDER_NEGATIVE_CACHE_TTL,
+};
+use set_aside::{SetAside, Standing};
 // See orivon-ipfs-routing/src/lib.rs: the `libp2p` facade doesn't
 // re-export `tcp`/`dns`/`tls`/`websocket` for ANY wasm32 target.
 // build_bitswap_swarm's wasi arm depends on libp2p-tcp/libp2p-dns directly
@@ -36,9 +38,9 @@ use libp2p::{connection_limits, identify, noise, ping, yamux, Multiaddr, PeerId,
 use libp2p::{tcp, tls, websocket, SwarmBuilder};
 #[cfg(target_os = "wasi")]
 use libp2p_dns as dns;
+use libp2p_stream::{Control as StreamControl, IncomingStreams};
 #[cfg(target_os = "wasi")]
 use libp2p_tcp as tcp;
-use libp2p_stream::{Control as StreamControl, IncomingStreams};
 use multihash::Multihash;
 use multihash_codetable::{Code, MultihashDigest};
 use prost::Message;
@@ -54,9 +56,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
-use tracing::Instrument;
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
+use tracing::Instrument;
 use url::Url;
 
 const BAD_BITSWAP_PROVIDER_TTL: Duration = Duration::from_secs(30);
@@ -165,8 +167,7 @@ const ENABLE_BITSWAP_INCOMING_READ_TIMEOUT_BACKOFF_ENV: &str =
 const ENABLE_BITSWAP_INCOMING_SOURCE_ADDR_SESSION_PEERS_ENV: &str =
     "ORIVON_IPFS_ENABLE_BITSWAP_INCOMING_SOURCE_ADDR_SESSION_PEERS";
 const BITSWAP_SESSION_SHORTCUT_GRACE: Duration = Duration::from_millis(0);
-const BITSWAP_SESSION_SHORTCUT_GRACE_MS_ENV: &str =
-    "ORIVON_IPFS_BITSWAP_SESSION_SHORTCUT_GRACE_MS";
+const BITSWAP_SESSION_SHORTCUT_GRACE_MS_ENV: &str = "ORIVON_IPFS_BITSWAP_SESSION_SHORTCUT_GRACE_MS";
 // Start provider lookup immediately. Recent session peers still race during
 // lookup/post-lookup; a separate pre-lookup head start became a median tax once
 // the post-lookup race covered useful session hits.
@@ -214,8 +215,7 @@ const DISABLE_MULTI_HTTP_FAST_POST_LOOKUP_RACE_ENV: &str =
 const MULTI_HTTP_FAST_POST_LOOKUP_RACE_MAX_SCORE_MS_ENV: &str =
     "ORIVON_IPFS_MULTI_HTTP_FAST_POST_LOOKUP_RACE_MAX_SCORE_MS";
 const MULTI_HTTP_FAST_POST_LOOKUP_RACE_MAX_SCORE: Duration = Duration::from_millis(100);
-const ENABLE_ZERO_HTTP_POST_LOOKUP_RACE_ENV: &str =
-    "ORIVON_IPFS_ENABLE_ZERO_HTTP_POST_LOOKUP_RACE";
+const ENABLE_ZERO_HTTP_POST_LOOKUP_RACE_ENV: &str = "ORIVON_IPFS_ENABLE_ZERO_HTTP_POST_LOOKUP_RACE";
 const ENABLE_ZERO_HTTP_POST_LOOKUP_DNS_PREFETCH_ENV: &str =
     "ORIVON_IPFS_ENABLE_ZERO_HTTP_POST_LOOKUP_DNS_PREFETCH";
 const DISABLE_ZERO_HTTP_POST_LOOKUP_DNS_PREFETCH_ENV: &str =
@@ -535,7 +535,12 @@ struct Asking {
 type AskKey = (BlockPartition, Cid, Option<String>, Option<u16>);
 
 impl Asking {
-    fn turn(&self, partition: &BlockPartition, cid: Cid, base: &Url) -> Arc<tokio::sync::Mutex<()>> {
+    fn turn(
+        &self,
+        partition: &BlockPartition,
+        cid: Cid,
+        base: &Url,
+    ) -> Arc<tokio::sync::Mutex<()>> {
         let key = (
             partition.clone(),
             cid,
@@ -580,6 +585,10 @@ struct NetworkAsk {
     /// Every lookup of the request has ended by then.
     lookup_by: Instant,
     ask_again_at: std::sync::Mutex<Option<Instant>>,
+    /// The providers that directories named after the lookup had returned.
+    later: tokio::sync::watch::Sender<Vec<Provider>>,
+    /// A lookup made after every provider had failed did not finish.
+    cut_short: std::sync::atomic::AtomicBool,
 }
 
 impl NetworkAsk {
@@ -588,6 +597,8 @@ impl NetworkAsk {
             include_resting,
             lookup_by,
             ask_again_at: std::sync::Mutex::new(None),
+            later: tokio::sync::watch::Sender::default(),
+            cut_short: Default::default(),
         }
     }
 
@@ -840,9 +851,9 @@ impl HttpRetriever {
             Some(context) => tokio::spawn(with_retrieval_request_context(context, task)),
             None => tokio::spawn(task),
         };
-        let result = task.await.map_err(|err| {
-            RetrievalError::Bitswap(format!("block fetch stopped: {err}"))
-        })?;
+        let result = task
+            .await
+            .map_err(|err| RetrievalError::Bitswap(format!("block fetch stopped: {err}")))?;
         tracing::info!(
             phase = "block_fetch_coalesced",
             cid = %cid,
@@ -867,6 +878,7 @@ impl HttpRetriever {
         let mut pause = FIRST_OUTAGE_PAUSE;
         let mut ask = Arc::new(NetworkAsk::new(false, started + LOOKUPS_WITHIN));
         let mut lookup_repeated = false;
+        let mut cut_short = false;
         let mut result = NETWORK_ASK
             .scope(ask.clone(), Box::pin(self.ask_once(cid, context.clone())))
             .await;
@@ -874,6 +886,13 @@ impl HttpRetriever {
             let err = match result {
                 Ok(fetched) => return Ok(fetched),
                 Err(err) => err,
+            };
+            cut_short |= ask.cut_short.load(Ordering::Relaxed);
+            // Nothing may take for absent what was not looked for to the end.
+            let given_up = |err: RetrievalError| match err {
+                RetrievalError::LookupUnfinished(_) => err,
+                err if cut_short => RetrievalError::LookupUnfinished(err.to_string()),
+                err => err,
             };
             let ask_again_at = if matches!(err, RetrievalError::LookupUnfinished(_)) {
                 let repeat = !lookup_repeated && started.elapsed() < LOOKUP_AGAIN_WITHIN;
@@ -883,11 +902,11 @@ impl HttpRetriever {
                 ask.ask_again_at()
             };
             let Some(ask_again_at) = ask_again_at else {
-                return Err(err);
+                return Err(given_up(err));
             };
             let wait = pause.max(ask_again_at.saturating_duration_since(Instant::now()));
             if started.elapsed() + wait >= OUTAGE_WAIT_WINDOW {
-                return Err(err);
+                return Err(given_up(err));
             }
             tracing::info!(
                 phase = "outage_wait",
@@ -922,21 +941,6 @@ impl HttpRetriever {
                 }
                 err => err,
             })
-    }
-
-    /// The routing's answer for `cid`, or a lookup left unfinished at the
-    /// request's deadline for one.
-    async fn lookup(
-        &self,
-        cid: &Cid,
-    ) -> std::result::Result<Vec<Provider>, orivon_ipfs_routing::RoutingError> {
-        let lookup = self.routing.providers(cid);
-        let Ok(by) = NETWORK_ASK.try_with(|ask| ask.lookup_by) else {
-            return lookup.await;
-        };
-        timeout(by.saturating_duration_since(Instant::now()), lookup)
-            .await
-            .unwrap_or(Err(orivon_ipfs_routing::RoutingError::WalkUnfinished))
     }
 
     async fn ask_network_for_block(
@@ -1371,7 +1375,7 @@ impl HttpRetriever {
                     provider_count = providers.len(),
                     elapsed_ms = provider_lookup_elapsed_ms
                 );
-                self.cache_providers(cid, &providers)?;
+                self.cache_providers(cid, &with_later_providers(&providers))?;
                 providers
             }
         };
@@ -1384,7 +1388,7 @@ impl HttpRetriever {
             return Ok((block, RetrievalSource::Cache));
         }
         match self
-            .fetch_from_providers_with_source(cid, &providers, context.clone())
+            .fetch_from_known_providers(cid, &providers, context.clone())
             .await
         {
             Ok((block, source)) => Ok((block, source)),
@@ -1401,119 +1405,8 @@ impl HttpRetriever {
             Err(err)
                 if !asking_resting_servers() && should_refresh_providers_after_failure(&err) =>
             {
-                let timeout_peer_count = bitswap_timeout_peers(&err).len();
-                let connection_timeout_peer_count = bitswap_connection_timeout_peers(&err).len();
-                let request_timeout = is_bitswap_request_timeout(&err);
-                tracing::info!(
-                    phase = if timeout_peer_count > 0 || request_timeout {
-                        "provider_refresh_after_timeout"
-                    } else {
-                        "provider_refresh_after_failure"
-                    },
-                    cid = %cid,
-                    timeout_peer_count,
-                    connection_timeout_peer_count,
-                    request_timeout,
-                    initial_error = %err
-                );
-                let routing_started = Instant::now();
-                let refreshed = match self.routing.providers(cid).await {
-                    Ok(providers) => {
-                        tracing::info!(
-                            phase = "provider_lookup",
-                            cid = %cid,
-                            provider_count = providers.len(),
-                            refreshed = true,
-                            elapsed_ms = routing_started.elapsed().as_millis()
-                        );
-                        providers
-                    }
-                    Err(refresh_err) => {
-                        tracing::info!(
-                            phase = "provider_lookup",
-                            cid = %cid,
-                            refreshed = true,
-                            error = %refresh_err,
-                            elapsed_ms = routing_started.elapsed().as_millis()
-                        );
-                        tracing::debug!(
-                            cid = %cid,
-                            error = %refresh_err,
-                            "provider refresh after retrieval failure failed"
-                        );
-                        return Err(err);
-                    }
-                };
-                let same_providers = same_provider_set(&providers, &refreshed);
-                let same_bitswap_peers = if request_timeout {
-                    same_bitswap_peer_set(&providers, &refreshed).await
-                } else {
-                    false
-                };
-                tracing::info!(
-                    phase = "retry_provider_count",
-                    cid = %cid,
-                    previous_provider_count = providers.len(),
-                    retry_provider_count = refreshed.len(),
-                    same_provider_set = same_providers,
-                    same_bitswap_peer_set = same_bitswap_peers,
-                    timeout_peer_count,
-                    connection_timeout_peer_count,
-                    request_timeout
-                );
-                if same_providers {
-                    if timeout_peer_count > 0 || request_timeout {
-                        tracing::info!(
-                            phase = if request_timeout {
-                                "provider_retry_after_request_timeout"
-                            } else {
-                                "provider_retry_after_timeout"
-                            },
-                            cid = %cid,
-                            provider_count = providers.len(),
-                            timeout_peer_count,
-                            request_timeout,
-                            initial_error = %err
-                        );
-                        return match self
-                            .fetch_from_providers_with_source(cid, &providers, context.clone())
-                            .await
-                        {
-                            Ok((block, source)) => Ok((block, source)),
-                            Err(retry_err) => Err(RetrievalError::Bitswap(format!(
-                                "initial provider retrieval failed ({err}); same-provider retry after timeout failed ({retry_err})"
-                            ))),
-                        };
-                    }
-                    if is_bitswap_connection_ready_failure(&err) {
-                        tracing::info!(
-                            phase = "provider_retry_after_connection_timeout",
-                            cid = %cid,
-                            provider_count = providers.len(),
-                            initial_error = %err
-                        );
-                        return match self
-                            .fetch_from_providers_with_source(cid, &providers, context.clone())
-                            .await
-                        {
-                            Ok((block, source)) => Ok((block, source)),
-                            Err(retry_err) => Err(RetrievalError::Bitswap(format!(
-                                "initial provider retrieval failed ({err}); same-provider retry failed ({retry_err})"
-                            ))),
-                        };
-                    }
-                    return Err(err);
-                }
-                self.cache_providers(cid, &refreshed)?;
-                match self
-                    .fetch_from_providers_with_source(cid, &refreshed, context.clone())
+                self.fetch_after_every_provider_failed(cid, providers, context, err)
                     .await
-                {
-                    Ok((block, source)) => Ok((block, source)),
-                    Err(refresh_err) => Err(RetrievalError::Bitswap(format!(
-                        "initial provider retrieval failed ({err}); refreshed provider retrieval failed ({refresh_err})"
-                    ))),
-                }
             }
             Err(err) => Err(err),
         }
@@ -5837,7 +5730,12 @@ impl FetchingBlockProvider {
             let context = context.clone();
             let cid = *cid;
             fetches.push(async move {
-                (cid, retriever.fetch_block_with_source_with_context(&cid, context).await)
+                (
+                    cid,
+                    retriever
+                        .fetch_block_with_source_with_context(&cid, context)
+                        .await,
+                )
             });
         }
         for (cid, fetched) in join_all(fetches).await {
@@ -6754,7 +6652,9 @@ const CERTIFICATE_REST: Duration = Duration::from_secs(5);
 enum HttpProviderFailure {
     /// It sent bytes that are not the block, or more than a block can be.
     WrongBytes,
-    MayPass { retry_after: Option<Duration> },
+    MayPass {
+        retry_after: Option<Duration>,
+    },
     /// It answered with a certificate that is not accepted: not a server that is down.
     CertificateRefused,
     /// Only this block is missing there, or the failure is on this side.
@@ -6765,10 +6665,12 @@ impl HttpProviderFailure {
     fn of(err: &RetrievalError) -> Self {
         let block_only = |status: u16| matches!(status, 404 | 410 | 451);
         match err {
-            RetrievalError::Core(CoreError::HashMismatch { .. } | CoreError::BlockTooLarge { .. })
-            | RetrievalError::HttpClient(orivon_ipfs_namesys::wasi_http::WasiHttpError::TooLarge(
-                _,
-            )) => Self::WrongBytes,
+            RetrievalError::Core(
+                CoreError::HashMismatch { .. } | CoreError::BlockTooLarge { .. },
+            )
+            | RetrievalError::HttpClient(
+                orivon_ipfs_namesys::wasi_http::WasiHttpError::TooLarge(_),
+            ) => Self::WrongBytes,
             RetrievalError::Core(_)
             | RetrievalError::Store(_)
             | RetrievalError::Url(_)
@@ -6787,7 +6689,9 @@ impl HttpProviderFailure {
             }
             #[cfg(not(target_os = "wasi"))]
             RetrievalError::Http(err)
-                if err.status().is_some_and(|status| block_only(status.as_u16())) =>
+                if err
+                    .status()
+                    .is_some_and(|status| block_only(status.as_u16())) =>
             {
                 Self::NotTheServers
             }
@@ -7676,6 +7580,9 @@ fn has_bitswap_provider_candidate(providers: &[Provider]) -> bool {
             && provider.addrs.iter().any(|addr| {
                 let mut parts = addr.split('/').filter(|part| !part.is_empty());
                 !parts.any(|part| matches!(part, "http" | "https"))
+                    && !addr
+                        .parse::<Multiaddr>()
+                        .is_ok_and(|addr| Transports::BUILD.lacks(&addr))
             })
     })
 }
@@ -10729,7 +10636,7 @@ fn unsupported_bitswap_addr_reason(addr: &Multiaddr) -> Option<BitswapAddrReject
     if has_circuit && !bitswap_circuit_addr_is_dialable(addr) {
         return Some(BitswapAddrRejection::Relay);
     }
-    if has_tcp || (has_udp && has_quic) {
+    if (has_tcp || (has_udp && has_quic)) && !Transports::BUILD.lacks(addr) {
         None
     } else {
         Some(BitswapAddrRejection::UnsupportedTransport)
@@ -12437,7 +12344,10 @@ mod bitswap_tests {
             .unwrap();
         let wss_by_name: Multiaddr = "/dns4/example.com/tcp/443/wss".parse().unwrap();
         assert!(bitswap_addr_score(&circuit) > bitswap_addr_score(&wss_by_name));
-        assert!(bitswap_addr_score(&circuit) < 9, "better than an unknown address");
+        assert!(
+            bitswap_addr_score(&circuit) < 9,
+            "better than an unknown address"
+        );
         assert_eq!(bitswap_transport_label(&circuit), "relay");
     }
 
@@ -13886,7 +13796,9 @@ mod bitswap_tests {
         let (relay_peer, relay_addr, relay_task) = spawn_relay_server().await;
         let (peer_id, circuit, swarm_task, stream_task) =
             spawn_relayed_bitswap_peer(relay_peer, relay_addr, cid, data.to_vec()).await;
-        assert!(circuit.iter().any(|part| matches!(part, Protocol::P2pCircuit)));
+        assert!(circuit
+            .iter()
+            .any(|part| matches!(part, Protocol::P2pCircuit)));
 
         let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
         let retriever = HttpRetriever::new(
@@ -14379,7 +14291,10 @@ mod bitswap_tests {
 
         assert!(matches!(err, RetrievalError::NoHttpProviders));
         assert!(store.get(&cid).unwrap().is_none());
-        assert_eq!(retriever.set_aside.standing(&provider_url), Standing::Refused);
+        assert_eq!(
+            retriever.set_aside.standing(&provider_url),
+            Standing::Refused
+        );
         server_task.abort();
     }
 
@@ -14408,7 +14323,10 @@ mod bitswap_tests {
 
         assert!(matches!(err, RetrievalError::NoHttpProviders));
         assert!(store.get(&cid).unwrap().is_none());
-        assert_eq!(retriever.set_aside.standing(&provider_url), Standing::Refused);
+        assert_eq!(
+            retriever.set_aside.standing(&provider_url),
+            Standing::Refused
+        );
         server_task.abort();
     }
 
@@ -14486,10 +14404,14 @@ mod bitswap_tests {
 
         let request = seen.lock().unwrap().to_ascii_lowercase();
         assert!(
-            request.starts_with(&format!("get /ipfs/{cid}?format=raw http/1.1").to_ascii_lowercase()),
+            request
+                .starts_with(&format!("get /ipfs/{cid}?format=raw http/1.1").to_ascii_lowercase()),
             "{request}"
         );
-        assert!(request.contains("accept: application/vnd.ipld.raw"), "{request}");
+        assert!(
+            request.contains("accept: application/vnd.ipld.raw"),
+            "{request}"
+        );
         task.abort();
     }
 
@@ -16562,9 +16484,10 @@ mod bitswap_tests {
             .await
             .unwrap();
 
-        let response = limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE, Duration::from_secs(5))
-            .await
-            .unwrap();
+        let response =
+            limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE, Duration::from_secs(5))
+                .await
+                .unwrap();
 
         assert_eq!(response.bytes, data);
         assert_eq!(response.stats.bytes_read, data.len());
@@ -16657,7 +16580,8 @@ mod bitswap_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_fetch_for_one_partition_is_neither_shared_nor_seen_by_another() {
         let data = b"fetched for two partitions";
-        let delay = single_http_provider_self_hedge_after().saturating_sub(Duration::from_millis(50));
+        let delay =
+            single_http_provider_self_hedge_after().saturating_sub(Duration::from_millis(50));
         let (cid, requests, server_task, store, retriever) =
             primed_partition_retriever(data, delay).await;
         let barrier = Arc::new(tokio::sync::Barrier::new(6));
@@ -16707,7 +16631,8 @@ mod bitswap_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_request_that_keeps_nothing_always_goes_to_the_network() {
         let data = b"fetched and forgotten";
-        let delay = single_http_provider_self_hedge_after().saturating_sub(Duration::from_millis(50));
+        let delay =
+            single_http_provider_self_hedge_after().saturating_sub(Duration::from_millis(50));
         let (cid, requests, server_task, store, retriever) =
             primed_partition_retriever(data, delay).await;
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
@@ -16726,7 +16651,11 @@ mod bitswap_tests {
             assert_eq!(source, RetrievalSource::HttpProvider);
             assert_eq!(block.data(), data);
         }
-        assert_eq!(requests.load(Ordering::Relaxed), 3, "no request rides another");
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            3,
+            "no request rides another"
+        );
         assert_eq!(store.block_count().unwrap(), 0);
         let (_, repeat) = retriever
             .scoped(BlockPartition::Discard)
@@ -16746,11 +16675,22 @@ mod bitswap_tests {
         store.scoped(keyed("site-a")).put_block(&cid, data).unwrap();
         let provider = FetchingBlockProvider::new(store, ProviderRoutingClient::Offline);
 
-        let hit = provider.scoped(keyed("site-a")).fetch_verified_block(&cid).await;
+        let hit = provider
+            .scoped(keyed("site-a"))
+            .fetch_verified_block(&cid)
+            .await;
         assert_eq!(hit.unwrap().data(), data);
-        for other in [keyed("site-b"), BlockPartition::Discard, BlockPartition::Shared] {
+        for other in [
+            keyed("site-b"),
+            BlockPartition::Discard,
+            BlockPartition::Shared,
+        ] {
             assert!(
-                provider.scoped(other).fetch_verified_block(&cid).await.is_err(),
+                provider
+                    .scoped(other)
+                    .fetch_verified_block(&cid)
+                    .await
+                    .is_err(),
                 "a block of site-a must not be a hit for another partition"
             );
         }
@@ -17061,7 +17001,10 @@ mod bitswap_tests {
             session_shortcut_timeout(&[peer(&[])]),
             BITSWAP_SESSION_SHORTCUT_TIMEOUT
         );
-        assert_eq!(session_shortcut_timeout(&[]), BITSWAP_SESSION_SHORTCUT_TIMEOUT);
+        assert_eq!(
+            session_shortcut_timeout(&[]),
+            BITSWAP_SESSION_SHORTCUT_TIMEOUT
+        );
     }
 
     #[tokio::test]
@@ -17086,7 +17029,10 @@ mod bitswap_tests {
 
         retriever.mark_single_session_shortcut_timeout_peer(&cid, &[peer]);
 
-        assert_ne!(retriever.set_aside.standing(&session_peer.to_string()), Standing::Open);
+        assert_ne!(
+            retriever.set_aside.standing(&session_peer.to_string()),
+            Standing::Open
+        );
     }
 
     #[tokio::test]
@@ -17120,8 +17066,14 @@ mod bitswap_tests {
 
         retriever.mark_single_session_shortcut_timeout_peer(&cid, &peers);
 
-        assert_eq!(retriever.set_aside.standing(&first.to_string()), Standing::Open);
-        assert_eq!(retriever.set_aside.standing(&second.to_string()), Standing::Open);
+        assert_eq!(
+            retriever.set_aside.standing(&first.to_string()),
+            Standing::Open
+        );
+        assert_eq!(
+            retriever.set_aside.standing(&second.to_string()),
+            Standing::Open
+        );
     }
 
     #[test]
@@ -17205,7 +17157,10 @@ mod bitswap_tests {
         );
 
         assert!(marked);
-        assert_ne!(retriever.set_aside.standing(&peer.to_string()), Standing::Open);
+        assert_ne!(
+            retriever.set_aside.standing(&peer.to_string()),
+            Standing::Open
+        );
     }
 
     #[tokio::test]
@@ -17241,7 +17196,10 @@ mod bitswap_tests {
         );
 
         assert!(marked);
-        assert_ne!(retriever.set_aside.standing(&peer.to_string()), Standing::Open);
+        assert_ne!(
+            retriever.set_aside.standing(&peer.to_string()),
+            Standing::Open
+        );
     }
 
     #[tokio::test]
@@ -17277,7 +17235,10 @@ mod bitswap_tests {
                 },
             )
         );
-        assert_eq!(retriever.set_aside.standing(&peer.to_string()), Standing::Open);
+        assert_eq!(
+            retriever.set_aside.standing(&peer.to_string()),
+            Standing::Open
+        );
     }
 
     #[tokio::test]
@@ -17352,7 +17313,10 @@ mod bitswap_tests {
                 },
             )
         );
-        assert_eq!(retriever.set_aside.standing(&peer.to_string()), Standing::Open);
+        assert_eq!(
+            retriever.set_aside.standing(&peer.to_string()),
+            Standing::Open
+        );
     }
 
     #[test]
@@ -18491,7 +18455,10 @@ mod bitswap_tests {
             started.elapsed() < BITSWAP_STREAM_READ_TIMEOUT,
             "single untrusted stale provider should refresh before the default stream read timeout"
         );
-        assert_ne!(retriever.set_aside.standing(&silent_peer_id.to_string()), Standing::Open);
+        assert_ne!(
+            retriever.set_aside.standing(&silent_peer_id.to_string()),
+            Standing::Open
+        );
         assert_eq!(store.get(&cid).unwrap().unwrap().data(), data);
 
         tokio::time::timeout(Duration::from_secs(5), good_stream)
@@ -20044,16 +20011,18 @@ mod bitswap_tests {
         let wait = Duration::from_secs(10);
 
         let system_dns = || {
-            libp2p::dns::tokio::Transport::system(tcp::tokio::Transport::new(
-                tcp::Config::default(),
-            ))
+            libp2p::dns::tokio::Transport::system(
+                tcp::tokio::Transport::new(tcp::Config::default()),
+            )
             .unwrap()
         };
         let mut listening = websocket::Config::new(system_dns());
         listening.set_tls_config(
             websocket::tls::Config::new(
                 websocket::tls::PrivateKey::new(server.key.clone()),
-                [websocket::tls::Certificate::new(server.certificate.to_vec())],
+                [websocket::tls::Certificate::new(
+                    server.certificate.to_vec(),
+                )],
             )
             .unwrap(),
         );
@@ -20064,8 +20033,7 @@ mod bitswap_tests {
             )
             .unwrap();
         let port = loop {
-            let event =
-                futures::future::poll_fn(|cx| Pin::new(&mut listening).poll(cx)).await;
+            let event = futures::future::poll_fn(|cx| Pin::new(&mut listening).poll(cx)).await;
             if let libp2p::core::transport::TransportEvent::NewAddress { listen_addr, .. } = event {
                 break listen_addr
                     .iter()
@@ -20078,14 +20046,15 @@ mod bitswap_tests {
         };
         tokio::spawn(async move {
             loop {
-                let event =
-                    futures::future::poll_fn(|cx| Pin::new(&mut listening).poll(cx)).await;
+                let event = futures::future::poll_fn(|cx| Pin::new(&mut listening).poll(cx)).await;
                 if let libp2p::core::transport::TransportEvent::Incoming { upgrade, .. } = event {
                     tokio::spawn(upgrade);
                 }
             }
         });
-        let address: Multiaddr = format!("/dns4/localhost/tcp/{port}/tls/ws").parse().unwrap();
+        let address: Multiaddr = format!("/dns4/localhost/tcp/{port}/tls/ws")
+            .parse()
+            .unwrap();
         let dial = || async {
             let options = libp2p::core::transport::DialOpts {
                 role: libp2p::core::Endpoint::Dialer,
@@ -20100,8 +20069,15 @@ mod bitswap_tests {
                 .map_err(|err| format!("{err:?}"))
         };
 
-        let err = timeout_http_client(wait).get(&url).send().await.unwrap_err();
-        assert!(orivon_ipfs_namesys::extra_roots::is_certificate_refusal(&err), "{err:?}");
+        let err = timeout_http_client(wait)
+            .get(&url)
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            orivon_ipfs_namesys::extra_roots::is_certificate_refusal(&err),
+            "{err:?}"
+        );
         assert_eq!(
             HttpProviderFailure::of(&RetrievalError::Http(err)),
             HttpProviderFailure::CertificateRefused
