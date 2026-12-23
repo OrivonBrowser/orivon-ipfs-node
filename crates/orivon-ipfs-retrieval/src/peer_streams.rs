@@ -4,8 +4,9 @@
 //! its answers, as the protocol leaves it free to. So a stream is read until it
 //! ends, however long it is quiet between two messages. What that can cost:
 //!
-//! - at most `MAX_PEER_STREAMS` are read at once. One more takes the place of
-//!   the quietest stream of the peer that holds the most;
+//! - at most `MAX_PEER_STREAMS` are read at once. One more takes the place of a
+//!   stream of the peer that holds the most: the one quiet for longest of those
+//!   that have answered already, then of the others;
 //! - each holds one message at a time, of at most `MAX_BITSWAP_MESSAGE`, in
 //!   memory that grows with the bytes that came, not with the length announced;
 //! - a message that has begun has a time limit;
@@ -21,6 +22,9 @@ pub(crate) struct PeerStream<S = Libp2pStream> {
     id: u64,
     pub(crate) peer: PeerId,
     stream: S,
+    /// False once a cancel did not go through: the peer does not read its own
+    /// stream, and half a message may be left on it.
+    takes_cancels: bool,
     /// Resolves when the stream lost its place.
     dropped: oneshot::Receiver<()>,
 }
@@ -33,6 +37,7 @@ pub(crate) struct PeerStreamRead<S = Libp2pStream> {
 
 struct Place {
     peer: PeerId,
+    answered: bool,
     /// The turn its last message came at, or the stream itself.
     heard: u64,
     _keep: oneshot::Sender<()>,
@@ -66,7 +71,7 @@ where
 
     pub(crate) fn add(&mut self, peer: PeerId, stream: S) {
         if self.places.len() >= MAX_PEER_STREAMS {
-            self.drop_quietest();
+            self.drop_one();
         }
         self.turn += 1;
         let id = self.turn;
@@ -75,6 +80,7 @@ where
             id,
             Place {
                 peer,
+                answered: false,
                 heard: id,
                 _keep: keep,
             },
@@ -84,6 +90,7 @@ where
                 id,
                 peer,
                 stream,
+                takes_cancels: true,
                 dropped,
             },
             Vec::new(),
@@ -100,12 +107,13 @@ where
         Some(read)
     }
 
-    /// Reads the next message, after telling the peer that `received` need not
-    /// be sent any more.
+    /// Reads the next message, after telling the peer that the blocks in
+    /// `received` need not be sent any more.
     pub(crate) fn read_on(&mut self, stream: PeerStream<S>, received: Vec<Cid>) {
         self.turn += 1;
         // No place: it was given to another stream while the message was handled.
         if let Some(place) = self.places.get_mut(&stream.id) {
+            place.answered = true;
             place.heard = self.turn;
             self.read(stream, received);
         }
@@ -114,30 +122,42 @@ where
     fn read(&mut self, mut stream: PeerStream<S>, received: Vec<Cid>) {
         let limit = self.message_timeout;
         self.reads.push(Box::pin(async move {
-            if !received.is_empty() {
-                let cancels = write_bitswap_cancels(&mut stream.stream, &received);
-                let _ = timeout(limit, cancels).await;
-            }
+            let PeerStream {
+                stream: io,
+                takes_cancels,
+                dropped,
+                ..
+            } = &mut stream;
+            let next = async {
+                if *takes_cancels && !received.is_empty() {
+                    let cancels = timeout(limit, write_bitswap_cancels(io, &received)).await;
+                    *takes_cancels = matches!(cancels, Ok(Ok(())));
+                }
+                read_message(io, limit).await
+            };
             let message = tokio::select! {
                 biased;
-                message = read_message(&mut stream.stream, limit) => message,
-                _ = &mut stream.dropped => Ok(None),
+                message = next => message,
+                _ = dropped => Ok(None),
             };
             PeerStreamRead { stream, message }
         }));
     }
 
-    fn drop_quietest(&mut self) {
+    fn drop_one(&mut self) {
         let mut held = HashMap::<PeerId, usize>::new();
         for place in self.places.values() {
             *held.entry(place.peer).or_default() += 1;
         }
-        let quietest = self
+        let least_missed = self
             .places
             .iter()
-            .max_by_key(|(_, place)| (held[&place.peer], std::cmp::Reverse(place.heard)))
+            .max_by_key(|(_, place)| {
+                let quiet = std::cmp::Reverse(place.heard);
+                (held[&place.peer], place.answered, quiet)
+            })
             .map(|(id, place)| (*id, place.peer));
-        if let Some((id, peer)) = quietest {
+        if let Some((id, peer)) = least_missed {
             self.places.remove(&id);
             tracing::info!(
                 phase = "bitswap_incoming_stream_read",
@@ -182,12 +202,19 @@ mod tests {
 
     const LIMIT: Duration = Duration::from_millis(50);
 
-    /// A stream whose bytes the test sends, and which takes any it is given.
-    struct TestStream(IntoAsyncRead<UnboundedReceiver<io::Result<Vec<u8>>>>);
+    /// A stream whose bytes the test sends.
+    struct TestStream {
+        bytes: IntoAsyncRead<UnboundedReceiver<io::Result<Vec<u8>>>>,
+        read_by_peer: bool,
+    }
 
     fn stream() -> (UnboundedSender<io::Result<Vec<u8>>>, TestStream) {
         let (peer, bytes) = unbounded();
-        (peer, TestStream(bytes.into_async_read()))
+        let stream = TestStream {
+            bytes: bytes.into_async_read(),
+            read_by_peer: true,
+        };
+        (peer, stream)
     }
 
     impl AsyncRead for TestStream {
@@ -196,7 +223,7 @@ mod tests {
             cx: &mut Context<'_>,
             buf: &mut [u8],
         ) -> Poll<io::Result<usize>> {
-            Pin::new(&mut self.0).poll_read(cx, buf)
+            Pin::new(&mut self.bytes).poll_read(cx, buf)
         }
     }
 
@@ -206,7 +233,11 @@ mod tests {
             _: &mut Context<'_>,
             buf: &[u8],
         ) -> Poll<io::Result<usize>> {
-            Poll::Ready(Ok(buf.len()))
+            if self.read_by_peer {
+                Poll::Ready(Ok(buf.len()))
+            } else {
+                Poll::Pending
+            }
         }
 
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -268,34 +299,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_stream_too_many_costs_the_peer_that_holds_the_most_its_quietest() {
+    async fn a_peer_that_does_not_read_its_own_stream_is_still_heard() {
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, b"a block");
+        let mut streams = PeerStreams::new(LIMIT);
+        let (peer, mut stream) = stream();
+        stream.read_by_peer = false;
+        streams.add(PeerId::random(), stream);
+        for takes_cancels in [true, false, false] {
+            peer.unbounded_send(Ok(message())).unwrap();
+            let read = streams.next().await.unwrap();
+            assert!(matches!(read.message, Ok(Some(_))));
+            assert_eq!(read.stream.takes_cancels, takes_cancels);
+            streams.read_on(read.stream, vec![cid]);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_stream_too_many_takes_the_place_of_the_least_missed() {
         let (greedy, other) = (PeerId::random(), PeerId::random());
         let mut streams = PeerStreams::new(LIMIT);
         let mut peers = Vec::new();
-        let mut add = |streams: &mut PeerStreams<TestStream>, peer| {
-            let (writer, stream) = stream();
-            peers.push(writer);
-            streams.add(peer, stream);
-        };
-        // The quietest of all is the other peer's.
-        add(&mut streams, other);
-        for _ in 1..MAX_PEER_STREAMS {
-            add(&mut streams, greedy);
+        for n in 0..MAX_PEER_STREAMS {
+            let (peer, stream) = stream();
+            streams.add(if n < 2 { other } else { greedy }, stream);
+            peers.push(peer);
         }
-        peers[1].unbounded_send(Ok(message())).unwrap();
-        let read = streams.next().await.unwrap();
-        let heard = read.stream.id;
-        streams.read_on(read.stream, Vec::new());
+        let mut answered = Vec::new();
+        for n in [0, 50, 40] {
+            peers[n].unbounded_send(Ok(message())).unwrap();
+            let read = streams.next().await.unwrap();
+            answered.push(read.stream.id);
+            streams.read_on(read.stream, Vec::new());
+        }
 
-        let (_writer, stream) = stream();
-        streams.add(other, stream);
+        // Of the peer that holds the most, the one that answered longest ago.
+        let (_peer, extra) = stream();
+        streams.add(other, extra);
 
         assert_eq!(streams.places.len(), MAX_PEER_STREAMS);
-        assert!(streams.places.contains_key(&heard));
+        assert!(!streams.places.contains_key(&answered[1]));
         let ended = streams.next().await.unwrap();
         assert!(matches!(ended.message, Ok(None)));
-        assert_eq!(ended.stream.peer, greedy);
-        assert_eq!(ended.stream.id, heard + 1);
+        assert_eq!((ended.stream.id, ended.stream.peer), (answered[1], greedy));
         assert_eq!(streams.reads.len(), MAX_PEER_STREAMS);
     }
 }
