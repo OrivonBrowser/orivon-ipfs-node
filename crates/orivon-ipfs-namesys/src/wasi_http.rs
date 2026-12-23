@@ -15,6 +15,7 @@
 // pool (see vendor/tokio in this workspace), the same mechanism that already
 // makes bootstrap-peer DNS work for libp2p-dns.
 
+use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use http_body_util::BodyExt;
@@ -181,75 +182,97 @@ async fn send(
     headers: &[(&str, &str)],
     allow_plaintext: bool,
 ) -> Result<hyper::Response<Incoming>, WasiHttpError> {
-    let uri: hyper::Uri = url
-        .parse()
-        .map_err(|_| WasiHttpError::InvalidUrl(url.to_string()))?;
-    let tls = match uri.scheme_str() {
-        Some("https") => true,
-        Some("http") if allow_plaintext => false,
-        _ => {
-            return Err(WasiHttpError::InvalidUrl(format!(
-                "{url}: only https:// is supported here"
-            )))
-        }
-    };
-    let host = uri
-        .host()
-        .ok_or_else(|| WasiHttpError::InvalidUrl(url.to_string()))?
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_string();
-    let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
-    let path_and_query = uri
-        .path_and_query()
-        .map(|value| value.as_str())
-        .unwrap_or("/")
-        .to_string();
-    let host_header = match uri.port_u16() {
-        Some(port) => format!("{}:{port}", uri.host().unwrap_or_default()),
-        None => uri.host().unwrap_or_default().to_string(),
-    };
+    Server::of(url, allow_plaintext).await?.send(headers).await
+}
 
-    let mut addrs = tokio::net::lookup_host((host.as_str(), port))
-        .await
-        .map_err(|source| WasiHttpError::Dns {
-            host: host.clone(),
-            source,
-        })?;
-    let sock_addr = addrs
-        .next()
-        .ok_or_else(|| WasiHttpError::NoAddress(host.clone()))?;
+/// Where one URL is asked for: its server, looked up once, and its path.
+pub(crate) struct Server {
+    host: String,
+    tls: bool,
+    address: SocketAddr,
+    host_header: String,
+    path_and_query: String,
+}
 
-    let tcp = TcpStream::connect(sock_addr)
-        .await
-        .map_err(WasiHttpError::Connect)?;
-
-    if tls {
-        let connector = TlsConnector::from(extra_roots::client_config());
-        let server_name = ServerName::try_from(host.clone())
+impl Server {
+    pub(crate) async fn of(url: &str, allow_plaintext: bool) -> Result<Self, WasiHttpError> {
+        let uri: hyper::Uri = url
+            .parse()
             .map_err(|_| WasiHttpError::InvalidUrl(url.to_string()))?;
-        let tls_stream = connector
-            .connect(server_name, tcp)
+        let tls = match uri.scheme_str() {
+            Some("https") => true,
+            Some("http") if allow_plaintext => false,
+            _ => {
+                return Err(WasiHttpError::InvalidUrl(format!(
+                    "{url}: only https:// is supported here"
+                )))
+            }
+        };
+        let host = uri
+            .host()
+            .ok_or_else(|| WasiHttpError::InvalidUrl(url.to_string()))?
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let port = uri.port_u16().unwrap_or(if tls { 443 } else { 80 });
+        let path_and_query = uri
+            .path_and_query()
+            .map(|value| value.as_str())
+            .unwrap_or("/")
+            .to_string();
+        let host_header = match uri.port_u16() {
+            Some(port) => format!("{}:{port}", uri.host().unwrap_or_default()),
+            None => uri.host().unwrap_or_default().to_string(),
+        };
+        let address = tokio::net::lookup_host((host.as_str(), port))
             .await
-            .map_err(|err| {
-                if extra_roots::is_certificate_refusal(&err) {
-                    extra_roots::note_refusal();
-                    WasiHttpError::Certificate(err)
-                } else {
-                    WasiHttpError::Tls(err)
-                }
-            })?;
+            .map_err(|source| WasiHttpError::Dns {
+                host: host.clone(),
+                source,
+            })?
+            .next();
+        let address = address.ok_or_else(|| WasiHttpError::NoAddress(host.clone()))?;
+        Ok(Self {
+            host,
+            tls,
+            address,
+            host_header,
+            path_and_query,
+        })
+    }
+
+    /// The name and port it is known by, as in a `Host` header.
+    pub(crate) fn authority(&self) -> &str {
+        &self.host_header
+    }
+
+    /// One GET on a connection of its own.
+    pub(crate) async fn send(
+        &self,
+        headers: &[(&str, &str)],
+    ) -> Result<hyper::Response<Incoming>, WasiHttpError> {
+        let tcp = TcpStream::connect(self.address)
+            .await
+            .map_err(WasiHttpError::Connect)?;
+        let path_and_query = self.path_and_query.clone();
+        if !self.tls {
+            return request_over(TokioIo::new(tcp), &self.host_header, path_and_query, headers)
+                .await;
+        }
+        let connector = TlsConnector::from(extra_roots::client_config());
+        let server_name = ServerName::try_from(self.host.clone())
+            .map_err(|_| WasiHttpError::InvalidUrl(self.host.clone()))?;
+        let tls_stream = connector.connect(server_name, tcp).await.map_err(|err| {
+            if extra_roots::is_certificate_refusal(&err) {
+                extra_roots::note_refusal();
+                WasiHttpError::Certificate(err)
+            } else {
+                WasiHttpError::Tls(err)
+            }
+        })?;
         request_over(
             TokioIo::new(tls_stream),
-            &host_header,
-            path_and_query,
-            headers,
-        )
-        .await
-    } else {
-        request_over(
-            TokioIo::new(tcp),
-            &host_header,
+            &self.host_header,
             path_and_query,
             headers,
         )
