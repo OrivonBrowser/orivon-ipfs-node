@@ -77,6 +77,10 @@ libp2p-dns = { path = "vendor/libp2p-dns" }
 # other address anywhere, so a lookup could never reach it. vendor/libp2p-kad/ORIVON.md has the
 # changes (a few lines in src/behaviour.rs).
 libp2p-kad = { path = "vendor/libp2p-kad" }
+# libp2p-stream 0.4.0-alpha keeps one inbound stream that nobody has taken yet and drops the
+# others, and an outbound one asked for just as its connection opens never comes. Either way an
+# answer is lost. vendor/libp2p-stream/ORIVON.md has the changes (src/shared.rs, src/behaviour.rs).
+libp2p-stream = { path = "vendor/libp2p-stream" }
 # Single-threaded runtime: `runtime::blocking::pool::spawn_task` on
 # wasi runs the blocking closure inline on the calling thread instead of
 # handing it to a worker-thread pool that can't exist under wasm32-wasip2
