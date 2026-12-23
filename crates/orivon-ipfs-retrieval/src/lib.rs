@@ -11158,15 +11158,24 @@ async fn fetch_bitswap_batch_over_outgoing_streams(
             request_timeouts,
             dial_errors.clone(),
             peer_transports.clone(),
-            set_aside.clone(),
         ));
     }
 
     let mut failures = Vec::new();
     while let Some(result) = attempts.next().await {
         match result {
-            Ok(data) => return Ok(data),
-            Err(err) => failures.push(err),
+            Ok(data) => {
+                if let Some(peer) = data.source_peer {
+                    set_aside.answered(&peer.to_string());
+                }
+                return Ok(data);
+            }
+            Err(err) => {
+                if err.kind == BitswapPeerFailureKind::DontHave {
+                    set_aside.answered(&err.id.to_string());
+                }
+                failures.push(err);
+            }
         }
     }
 
@@ -11270,7 +11279,6 @@ async fn request_bitswap_blocks_after_connection(
     request_timeouts: BitswapRequestTimeouts,
     dial_errors: DialErrorLog,
     peer_transports: PeerTransportLog,
-    set_aside: SetAside,
 ) -> std::result::Result<BitswapFetchBatchResult, BitswapPeerFailure> {
     let BitswapPeerTarget {
         id: peer_id,
@@ -11420,10 +11428,6 @@ async fn request_bitswap_blocks_after_connection(
             detail: format!("{peer_id}: peer returned DONT_HAVE"),
         }),
     };
-    if matches!(&result, Err(err) if err.kind == BitswapPeerFailureKind::DontHave) || result.is_ok()
-    {
-        set_aside.answered(&peer_id.to_string());
-    }
     match &result {
         Ok(result) => {
             let requested_bytes = result
