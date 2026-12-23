@@ -1,48 +1,85 @@
-//! The name servers the WASI build resolves `/dns*` and `/dnsaddr` names with.
+//! What a name in a peer's address stands for, for the WebAssembly build: `/dns`, `/dns4` and
+//! `/dns6` are answered by the host the node runs on, `/dnsaddr` by the TXT lookup over
+//! DNS-over-HTTPS that DNSLink uses.
 //!
-//! A program running in Orivon has no system resolver, and its UDP datagrams are dropped unless the
-//! host granted a send to the exact server. TCP to a name server is the path a host can grant
-//! without opening UDP, so the config here names two servers and speaks TCP to them only. The
-//! hosts that run this node must allow TCP connections to both addresses in [`NAME_SERVERS`];
-//! port 53 is reserved in Orivon, so the grant has to name the address and port, not just the host.
+//! [`Transport`] puts it under a swarm. Every name of an address is asked at the same time, and
+//! every address they give is dialled as soon as it is known, so that a name or an address that
+//! says nothing holds back no other one.
 
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::net::IpAddr;
+use std::sync::Arc;
 
-use hickory_resolver::config::{NameServerConfig, NameServerConfigGroup, ResolverConfig};
-use hickory_resolver::proto::xfer::Protocol;
+use async_trait::async_trait;
+use orivon_ipfs_namesys::{host_lookup, CloudflareDohResolver, DnsTxtResolver};
 
-/// Cloudflare's public resolvers, IPv4 only: the node dials out over IPv4 on every host that runs it.
-pub const NAME_SERVERS: [SocketAddr; 2] = [
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 0, 0, 1)), 53),
-];
+mod resolver;
+mod transport;
+#[cfg(test)]
+mod transport_tests;
 
-/// A resolver config with [`NAME_SERVERS`] over TCP, no UDP, no IPv6 server, no search domain.
-pub fn tcp_resolver_config() -> ResolverConfig {
-    let servers: Vec<NameServerConfig> = NAME_SERVERS
-        .iter()
-        .map(|addr| NameServerConfig::new(*addr, Protocol::Tcp))
-        .collect();
-    ResolverConfig::from_parts(None, Vec::new(), NameServerConfigGroup::from(servers))
+pub use resolver::Resolver;
+pub use transport::{Error, Transport};
+
+/// The name a `/dnsaddr/<host>` address has its TXT records under.
+const DNSADDR_PREFIX: &str = "_dnsaddr.";
+
+/// The two questions a peer's address can ask.
+#[async_trait]
+pub trait Names: std::fmt::Debug + Send + Sync {
+    /// The IP addresses of `host`, of both families.
+    async fn addresses(&self, host: &str) -> Result<Vec<IpAddr>, String>;
+
+    /// The TXT records that say what `/dnsaddr/<host>` stands for.
+    async fn dnsaddr_records(&self, host: &str) -> Result<Vec<String>, String>;
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+/// `/dnsaddr` over DNS-over-HTTPS, IP addresses from the host.
+#[derive(Debug, Default)]
+pub struct HostNames(CloudflareDohResolver);
 
-    #[test]
-    fn config_names_the_two_cloudflare_servers_over_tcp_only() {
-        let config = tcp_resolver_config();
-        let servers = config.name_servers();
+#[async_trait]
+impl Names for HostNames {
+    async fn addresses(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        host_lookup::addresses(host)
+            .await
+            .map_err(|err| err.to_string())
+    }
 
-        let addrs: Vec<String> = servers.iter().map(|s| s.socket_addr.to_string()).collect();
-        assert_eq!(addrs, ["1.1.1.1:53", "1.0.0.1:53"]);
-        assert!(
-            servers.iter().all(|s| s.protocol == Protocol::Tcp),
-            "a UDP name server would send datagrams the host drops"
-        );
-        assert!(servers.iter().all(|s| s.socket_addr.is_ipv4()));
-        assert!(config.domain().is_none());
-        assert!(config.search().is_empty());
+    async fn dnsaddr_records(&self, host: &str) -> Result<Vec<String>, String> {
+        DohNames::records(&self.0, host).await
+    }
+}
+
+/// Both over DNS-over-HTTPS.
+#[derive(Debug, Default)]
+pub struct DohNames(CloudflareDohResolver);
+
+impl DohNames {
+    async fn records(resolver: &CloudflareDohResolver, host: &str) -> Result<Vec<String>, String> {
+        resolver
+            .txt_lookup(&format!("{DNSADDR_PREFIX}{host}"))
+            .await
+            .map_err(|err| err.to_string())
+    }
+}
+
+#[async_trait]
+impl Names for DohNames {
+    async fn addresses(&self, host: &str) -> Result<Vec<IpAddr>, String> {
+        self.0.ip_lookup(host).await.map_err(|err| err.to_string())
+    }
+
+    async fn dnsaddr_records(&self, host: &str) -> Result<Vec<String>, String> {
+        Self::records(&self.0, host).await
+    }
+}
+
+/// The names of this build: a native one has no host to ask but the operating system, whose DNS a
+/// peer's addresses are not told to.
+pub fn names() -> Arc<dyn Names> {
+    if cfg!(target_os = "wasi") {
+        Arc::new(HostNames::default())
+    } else {
+        Arc::new(DohNames::default())
     }
 }

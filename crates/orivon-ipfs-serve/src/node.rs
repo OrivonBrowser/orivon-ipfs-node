@@ -28,8 +28,6 @@ use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{connection_limits, identify, noise, ping, yamux, Multiaddr, PeerId, Transport};
 use libp2p_stream::Control;
 #[cfg(target_os = "wasi")]
-use libp2p_dns as dns;
-#[cfg(target_os = "wasi")]
 use libp2p_tcp as tcp;
 #[cfg(not(target_os = "wasi"))]
 use libp2p::{dns, tcp};
@@ -356,11 +354,7 @@ async fn build_swarm(
         tcp_transport.boxed()
     };
     #[cfg(target_os = "wasi")]
-    let transport = dns::tokio::Transport::custom(
-        tcp_transport,
-        orivon_ipfs_dns::tcp_resolver_config(),
-        dns::ResolverOpts::default(),
-    );
+    let transport = orivon_ipfs_dns::Transport::new(tcp_transport, orivon_ipfs_dns::Resolver::default());
     #[cfg(not(target_os = "wasi"))]
     let transport = dns::tokio::Transport::system(tcp_transport)
         .map_err(|err| StartError(err.to_string()))?;

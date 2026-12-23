@@ -23,11 +23,9 @@ tracing.workspace = true
 unsigned-varint.workspace = true
 
 # The libp2p facade re-exports neither tcp nor dns on wasm32 (see
-# orivon-ipfs-retrieval/Cargo.toml), so WASI depends on them directly.
+# orivon-ipfs-retrieval/Cargo.toml), so WASI depends on libp2p-tcp directly and has orivon-ipfs-dns for names.
 [target.'cfg(target_os = "wasi")'.dependencies]
 libp2p-tcp = { version = "0.44.1", features = ["tokio"] }
-libp2p-dns = { version = "0.44.0", features = ["tokio"] }
-# The DNS transport below resolves over TCP only, because a host grants no UDP (see orivon-ipfs-dns).
 orivon-ipfs-dns.workspace = true
 
 [dev-dependencies]

@@ -10,10 +10,8 @@
 // wiring up hyper-util's generic connector service, since a one-shot,
 // one-connection GET has no need for its connection pooling.
 //
-// DNS goes through `tokio::net::lookup_host` (this crate's std resolver
-// path): on wasi, that funnels through the vendored tokio's inline blocking
-// pool (see vendor/tokio in this workspace), the same mechanism that already
-// makes bootstrap-peer DNS work for libp2p-dns.
+// Names are looked up by the host (src/host_lookup.rs), without holding the
+// one thread a wasi build has.
 
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -27,7 +25,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::TlsConnector;
 
-use crate::extra_roots;
+use crate::{extra_roots, host_lookup};
 
 #[derive(Debug, thiserror::Error)]
 pub enum WasiHttpError {
@@ -224,14 +222,15 @@ impl Server {
             Some(port) => format!("{}:{port}", uri.host().unwrap_or_default()),
             None => uri.host().unwrap_or_default().to_string(),
         };
-        let address = tokio::net::lookup_host((host.as_str(), port))
+        let address = host_lookup::addresses(&host)
             .await
             .map_err(|source| WasiHttpError::Dns {
                 host: host.clone(),
                 source,
             })?
-            .next();
-        let address = address.ok_or_else(|| WasiHttpError::NoAddress(host.clone()))?;
+            .first()
+            .map(|ip| SocketAddr::new(*ip, port))
+            .ok_or_else(|| WasiHttpError::NoAddress(host.clone()))?;
         Ok(Self {
             host,
             tls,

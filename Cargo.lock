@@ -1787,6 +1787,8 @@ dependencies = [
 [[package]]
 name = "libp2p-dns"
 version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0b770c1c8476736ca98c578cba4b505104ff8e842c2876b528925f9766379f9a"
 dependencies = [
  "async-trait",
  "futures",
@@ -2520,7 +2522,12 @@ dependencies = [
 name = "orivon-ipfs-dns"
 version = "0.4.4"
 dependencies = [
- "hickory-resolver",
+ "async-trait",
+ "futures",
+ "libp2p",
+ "orivon-ipfs-namesys",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
@@ -2579,6 +2586,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "wasip2",
  "webpki-roots 1.0.7",
 ]
 
@@ -2589,7 +2597,6 @@ dependencies = [
  "cid",
  "futures",
  "libp2p",
- "libp2p-dns",
  "libp2p-stream",
  "libp2p-tcp",
  "multihash",
@@ -2621,7 +2628,6 @@ dependencies = [
  "futures",
  "ipld-core",
  "libp2p",
- "libp2p-dns",
  "libp2p-identity",
  "libp2p-tcp",
  "multihash",
@@ -2646,7 +2652,6 @@ dependencies = [
  "cid",
  "futures",
  "libp2p",
- "libp2p-dns",
  "libp2p-stream",
  "libp2p-tcp",
  "multihash",
@@ -4605,6 +4610,9 @@ name = "wit-bindgen"
 version = "0.57.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
+dependencies = [
+ "bitflags",
+]
 
 [[package]]
 name = "wit-bindgen-core"

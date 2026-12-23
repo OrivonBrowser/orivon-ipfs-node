@@ -42,6 +42,23 @@ fn untried(providers: &[Provider], tried: &[Provider]) -> Vec<Provider> {
         .collect()
 }
 
+/// What the directories have named since the lookup, beyond `known`, once a
+/// server is among it.
+async fn servers_named_since(known: &[Provider]) -> Vec<Provider> {
+    if let Ok(mut heard) = NETWORK_ASK.try_with(|ask| ask.later.subscribe()) {
+        loop {
+            let new = untried(&heard.borrow_and_update(), known);
+            if new.iter().any(|provider| !provider.http_urls.is_empty()) {
+                return new;
+            }
+            if heard.changed().await.is_err() {
+                break;
+            }
+        }
+    }
+    std::future::pending().await
+}
+
 /// Ends the task it holds when it goes.
 pub(super) struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
@@ -96,7 +113,9 @@ impl HttpRetriever {
     }
 
     /// Fetches from `providers`; should they be silent, whoever else the
-    /// directories name is asked beside them.
+    /// directories name is asked beside them. A server they name while only
+    /// peers are being asked is not waited with: the network's first answer is
+    /// often one peer that has gone, and a dial to it takes seconds to end.
     pub(super) async fn fetch_from_known_providers(
         &self,
         cid: &Cid,
@@ -107,7 +126,7 @@ impl HttpRetriever {
         let Ok(until) = NETWORK_ASK.try_with(|ask| ask.lookup_by) else {
             return first.await;
         };
-        let beside = async {
+        let silent = async {
             // As long as a shared fetch is waited for before being made again: a
             // server that is only slow is not doubled.
             tokio::time::sleep(BLOCK_FETCH_COALESCE_HEDGE_AFTER).await;
@@ -115,7 +134,13 @@ impl HttpRetriever {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             let named = self.routing.directories(cid, until).await.providers;
-            let new = untried(&with_later_providers(&named), providers);
+            untried(&with_later_providers(&named), providers)
+        };
+        let beside = async {
+            let new = tokio::select! {
+                new = silent => new,
+                new = servers_named_since(providers) => new,
+            };
             if new.is_empty() {
                 std::future::pending::<()>().await;
             }

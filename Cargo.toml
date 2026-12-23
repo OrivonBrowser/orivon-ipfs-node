@@ -61,17 +61,13 @@ orivon-ipfs-routing = { path = "crates/orivon-ipfs-routing" }
 orivon-ipfs-retrieval = { path = "crates/orivon-ipfs-retrieval" }
 orivon-ipfs-serve = { path = "crates/orivon-ipfs-serve" }
 
-# wasm32-wasip2 build (orivon-ipfs-gateway). The vendored `if-watch` and
-# `libp2p-dns` are the crates.io releases this lockfile resolves, each with one
-# added wasi arm. `if-watch`'s generic fallback backend has no WASI support at
-# all (needs async-io + if-addrs, neither builds there); its wasi arm never
-# observes an interface, which libp2p-tcp already tolerates. `libp2p-dns`
-# compiles everywhere except its `Transport::system()` constructor (unused
-# here), which unconditionally calls a unix/windows-only resolv.conf reader;
-# it is gated out on wasi. Native builds are unaffected either way.
+# wasm32-wasip2 build (orivon-ipfs-gateway). The vendored `if-watch` is the
+# crates.io release this lockfile resolves, with one added wasi arm: its generic
+# fallback backend has no WASI support at all (needs async-io + if-addrs,
+# neither builds there); the wasi arm never observes an interface, which
+# libp2p-tcp already tolerates. Native builds are unaffected.
 [patch.crates-io]
 if-watch = { path = "vendor/if-watch" }
-libp2p-dns = { path = "vendor/libp2p-dns" }
 # libp2p-kad 0.48.0 hands a lookup's caller the ids of the providers it found and drops the
 # addresses their records carried. A provider that is a DHT client behind a circuit relay has no
 # other address anywhere, so a lookup could never reach it. vendor/libp2p-kad/ORIVON.md has the
