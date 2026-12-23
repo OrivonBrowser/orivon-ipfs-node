@@ -309,6 +309,13 @@ const ENABLE_BITSWAP_DIRECT_IP_PROVIDER_CANDIDATES_ONLY_ENV: &str =
     "ORIVON_IPFS_ENABLE_BITSWAP_DIRECT_IP_PROVIDER_CANDIDATES_ONLY";
 const BITSWAP_DNS_PREFETCH_CONCURRENCY: usize = 8;
 const BITSWAP_DNS_LOOKUP_TIMEOUT_MS_ENV: &str = "ORIVON_IPFS_BITSWAP_DNS_LOOKUP_TIMEOUT_MS";
+/// How long one name of a Bitswap provider may take to look up: past a new
+/// connection to the resolver with round trips of 600 ms. Where the resolver is
+/// dropped, a fetch waited 20 s here for a provider while others had addresses.
+/// 0 in the variable above takes the limit off.
+const BITSWAP_DNS_LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long no provider's name is looked up after one lookup got no answer.
+const PROVIDER_RESOLVER_REST: Duration = Duration::from_secs(20);
 const BITSWAP_DNS_EXPANSION_CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const MAX_BITSWAP_DNS_EXPANSION_CACHE_ENTRIES: usize = 128;
 const ENABLE_BITSWAP_DNS_EXPANSION_CACHE_ENV: &str =
@@ -7324,10 +7331,11 @@ fn bitswap_dns_lookup_timeout() -> Option<Duration> {
 }
 
 fn bitswap_dns_lookup_timeout_from_env_value(value: Option<&str>) -> Option<Duration> {
-    value
-        .and_then(|value| value.parse::<u64>().ok())
-        .filter(|value| *value > 0)
-        .map(Duration::from_millis)
+    match value.and_then(|value| value.parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(millis) => Some(Duration::from_millis(millis)),
+        None => Some(BITSWAP_DNS_LOOKUP_TIMEOUT),
+    }
 }
 
 fn bitswap_dominant_session_peer_mode() -> Option<DominantSessionPeerMode> {
@@ -10411,26 +10419,53 @@ async fn resolve_dnsaddr_host(
     host: String,
 ) -> (String, Vec<String>) {
     let lookup = format!("_dnsaddr.{host}");
-    let records = match bitswap_dns_lookup_timeout() {
-        Some(lookup_timeout) => match timeout(lookup_timeout, resolver.txt_lookup(&lookup)).await {
-            Ok(Ok(records)) => dnsaddr_records(records),
-            Ok(Err(_)) => Vec::new(),
-            Err(_) => {
-                tracing::info!(
-                    phase = "bitswap_dns_lookup_timeout",
-                    lookup_kind = "dnsaddr",
-                    host = %host,
-                    timeout_ms = lookup_timeout.as_millis()
-                );
-                Vec::new()
-            }
-        },
-        None => match resolver.txt_lookup(&lookup).await {
-            Ok(records) => dnsaddr_records(records),
-            Err(_) => Vec::new(),
-        },
+    let records = provider_name(
+        bitswap_dns_lookup_timeout(),
+        "dnsaddr",
+        &host,
+        resolver.txt_lookup(&lookup),
+    )
+    .await;
+    (host, dnsaddr_records(records))
+}
+
+/// When the resolver of provider names was last silent, and until when no
+/// lookup waits for it: it is one server, silent for every name alike.
+static PROVIDER_RESOLVER_SILENT_UNTIL: std::sync::Mutex<Option<Instant>> =
+    std::sync::Mutex::new(None);
+
+/// One name of a provider, or nothing where the resolver has none, or gives no
+/// answer within `limit`, or gave none a moment ago.
+async fn provider_name<T: Default, E>(
+    limit: Option<Duration>,
+    lookup_kind: &'static str,
+    host: &str,
+    lookup: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> T {
+    let Some(limit) = limit else {
+        return lookup.await.unwrap_or_default();
     };
-    (host, records)
+    let silent_until = || {
+        PROVIDER_RESOLVER_SILENT_UNTIL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    };
+    if silent_until().is_some_and(|until| Instant::now() < until) {
+        return T::default();
+    }
+    match timeout(limit, lookup).await {
+        Ok(found) => found.unwrap_or_default(),
+        Err(_) => {
+            *silent_until() = Some(Instant::now() + PROVIDER_RESOLVER_REST);
+            tracing::info!(
+                phase = "bitswap_dns_lookup_timeout",
+                lookup_kind,
+                host = %host,
+                timeout_ms = limit.as_millis()
+            );
+            T::default()
+        }
+    }
 }
 
 async fn resolve_dns_ip_hosts(hosts: Vec<String>) -> Vec<(String, Vec<IpAddr>)> {
@@ -10458,21 +10493,13 @@ async fn resolve_dns_ip_host(
     resolver: Arc<CloudflareDohResolver>,
     host: String,
 ) -> (String, Vec<IpAddr>) {
-    let addrs = match bitswap_dns_lookup_timeout() {
-        Some(lookup_timeout) => match timeout(lookup_timeout, resolver.ip_lookup(&host)).await {
-            Ok(addrs) => addrs.unwrap_or_default(),
-            Err(_) => {
-                tracing::info!(
-                    phase = "bitswap_dns_lookup_timeout",
-                    lookup_kind = "dns_ip",
-                    host = %host,
-                    timeout_ms = lookup_timeout.as_millis()
-                );
-                Vec::new()
-            }
-        },
-        None => resolver.ip_lookup(&host).await.unwrap_or_default(),
-    };
+    let addrs = provider_name(
+        bitswap_dns_lookup_timeout(),
+        "dns_ip",
+        &host,
+        resolver.ip_lookup(&host),
+    )
+    .await;
     (host, addrs)
 }
 
@@ -16393,11 +16420,35 @@ mod bitswap_tests {
         );
     }
 
+    #[tokio::test]
+    async fn one_silent_lookup_of_a_provider_name_holds_up_no_other() {
+        let limit = Duration::from_millis(200);
+        let silent = |host: &'static str| {
+            let never = std::future::pending::<std::result::Result<Vec<String>, ()>>();
+            provider_name(Some(limit), "dnsaddr", host, never)
+        };
+        let started = Instant::now();
+
+        assert!(silent("a.example").await.is_empty());
+        assert!(started.elapsed() >= limit);
+        assert!(silent("b.example").await.is_empty());
+        assert!(started.elapsed() < limit * 2);
+
+        *PROVIDER_RESOLVER_SILENT_UNTIL.lock().unwrap() = None;
+        let found = async { Ok::<_, ()>(vec!["dnsaddr=/ip4/192.0.2.1".to_string()]) };
+        let found = provider_name(Some(limit), "dnsaddr", "c.example", found).await;
+        assert_eq!(found.len(), 1);
+    }
+
     #[test]
     fn bitswap_dns_lookup_timeout_env_value_parses_optional_override() {
-        assert_eq!(bitswap_dns_lookup_timeout_from_env_value(None), None);
+        for unset in [None, Some("bad")] {
+            assert_eq!(
+                bitswap_dns_lookup_timeout_from_env_value(unset),
+                Some(BITSWAP_DNS_LOOKUP_TIMEOUT)
+            );
+        }
         assert_eq!(bitswap_dns_lookup_timeout_from_env_value(Some("0")), None);
-        assert_eq!(bitswap_dns_lookup_timeout_from_env_value(Some("bad")), None);
         assert_eq!(
             bitswap_dns_lookup_timeout_from_env_value(Some("250")),
             Some(Duration::from_millis(250))

@@ -340,6 +340,10 @@ found": it is made once more, both ending within 30 s of the request. A raw bloc
 with `503` and `Retry-After: 1` when the lookup did not finish or the block is still arriving; the
 transfer goes on, and the next request for the block joins it.
 
+The names in a Bitswap provider's addresses (`/dnsaddr`, `/dns4`, `/dns6`) are looked up at one DNS-over-HTTPS
+server, each for at most 5 s (`ORIVON_IPFS_BITSWAP_DNS_LOOKUP_TIMEOUT_MS`; 0 for no limit). After one lookup got no
+answer in that time none is made for 20 s, and those providers are tried without the names' addresses.
+
 The light DHT walks the Amino DHT from six bootstrap peers on a swarm of its own, built for the one
 lookup and dropped after it. The walk asks ten peers at a time, holds up to 64 connections and 32
 dials in progress, gives a dial 5 seconds and closes a connection 5 seconds after its last request:
