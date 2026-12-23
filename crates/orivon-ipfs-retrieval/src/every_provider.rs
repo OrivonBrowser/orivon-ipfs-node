@@ -43,9 +43,9 @@ fn untried(providers: &[Provider], tried: &[Provider]) -> Vec<Provider> {
 }
 
 /// Ends the task it holds when it goes.
-struct Walk(tokio::task::JoinHandle<Answers>);
+pub(super) struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
-impl Drop for Walk {
+impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
     }
@@ -71,19 +71,22 @@ impl HttpRetriever {
         .unwrap_or(Err(RoutingError::WalkUnfinished))?;
         if let Some(mut later) = found.later {
             let (retriever, cid) = (self.clone(), *cid);
-            tokio::spawn(
+            let heard = ask.later.clone();
+            let listening = tokio::spawn(
                 async move {
                     while let Some(answer) = later.recv().await {
                         let Ok(more) = answer else { continue };
                         if let Ok(Some(known)) = retriever.cached_providers(&cid) {
                             let _ = retriever.cache_providers(&cid, &joined(known, more.clone()));
                         }
-                        ask.later
-                            .send_modify(|all| *all = joined(std::mem::take(all), more));
+                        heard.send_modify(|all| *all = joined(std::mem::take(all), more));
                     }
                 }
                 .in_current_span(),
             );
+            *ask.listening
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(AbortOnDrop(listening));
         }
         Ok(found.providers)
     }
@@ -161,7 +164,7 @@ impl HttpRetriever {
             .unwrap_or_else(|_| started + LOOKUPS_WITHIN);
         let routing = self.routing.clone();
         let wanted = *cid;
-        let mut walk = Walk(tokio::spawn(
+        let mut walk = AbortOnDrop(tokio::spawn(
             async move { routing.network(&wanted, until).await }.in_current_span(),
         ));
         let mut tried = providers.clone();

@@ -139,14 +139,20 @@ pub(super) struct Gathering {
 }
 
 impl Gathering {
-    /// Each query runs on its own, so an answer nobody waits for still arrives.
+    /// Each query runs on its own, so it is heard after a lookup has returned,
+    /// for as long as the answers are listened to.
     pub(super) fn start(client: &DelegatedRoutingClient, cid: &Cid) -> Self {
         let (heard, answers) = mpsc::unbounded_channel();
         for endpoint in client.endpoints.clone() {
             let (client, heard, cid) = (client.clone(), heard.clone(), *cid);
             tokio::spawn(
                 async move {
-                    let _ = heard.send(client.providers_from_endpoint(&endpoint, &cid).await);
+                    tokio::select! {
+                        answer = client.providers_from_endpoint(&endpoint, &cid) => {
+                            let _ = heard.send(answer);
+                        }
+                        _ = heard.closed() => {}
+                    }
                 }
                 .in_current_span(),
             );

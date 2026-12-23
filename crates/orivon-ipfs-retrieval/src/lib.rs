@@ -586,7 +586,10 @@ struct NetworkAsk {
     lookup_by: Instant,
     ask_again_at: std::sync::Mutex<Option<Instant>>,
     /// The providers that directories named after the lookup had returned.
-    later: tokio::sync::watch::Sender<Vec<Provider>>,
+    later: Arc<tokio::sync::watch::Sender<Vec<Provider>>>,
+    /// Listens for them until the ask is over: what is still unanswered then
+    /// is not waited for.
+    listening: std::sync::Mutex<Option<every_provider::AbortOnDrop<()>>>,
     /// A lookup made after every provider had failed did not finish.
     cut_short: std::sync::atomic::AtomicBool,
 }
@@ -597,7 +600,8 @@ impl NetworkAsk {
             include_resting,
             lookup_by,
             ask_again_at: std::sync::Mutex::new(None),
-            later: tokio::sync::watch::Sender::default(),
+            later: Default::default(),
+            listening: Default::default(),
             cut_short: Default::default(),
         }
     }
