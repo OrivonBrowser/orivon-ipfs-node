@@ -16,9 +16,7 @@ use libp2p::{identify, ping};
 use tokio::sync::{oneshot, watch};
 use tracing::Instrument as _;
 
-use super::{
-    DhtBehaviour, DhtBehaviourEvent, LightDhtClient, Provider, Result, RoutingError,
-};
+use super::{DhtBehaviour, DhtBehaviourEvent, LightDhtClient, Provider, Result, RoutingError};
 
 /// Walks that go on with nobody waiting. Each holds up to 64 connections, and a person who gave
 /// up on a page has seldom left more than its first few blocks unanswered.

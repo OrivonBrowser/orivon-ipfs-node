@@ -1333,7 +1333,9 @@ impl LightDhtClient {
     }
 
     fn starts_from(&self, peer: &PeerId) -> bool {
-        self.starting_peers.iter().any(|(starting, _)| starting == peer)
+        self.starting_peers
+            .iter()
+            .any(|(starting, _)| starting == peer)
     }
 }
 

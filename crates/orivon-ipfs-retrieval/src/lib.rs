@@ -1,9 +1,11 @@
 mod every_provider;
+mod message_room;
 #[cfg(test)]
 mod outage_tests;
 mod peer_streams;
 mod set_aside;
 use every_provider::with_later_providers;
+use message_room::{Asked, MessageRoom, PeerRoom, Taken};
 use peer_streams::PeerStreams;
 
 use cid::Cid;
@@ -7840,6 +7842,8 @@ struct BitswapPeerTarget {
     connection_ready: Option<oneshot::Receiver<()>>,
     /// Resolves when the peer says on its own stream that it lacks the blocks.
     refused: Option<oneshot::Receiver<()>>,
+    /// Puts what the peer sends before what nobody asked for.
+    asked: Asked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -7965,6 +7969,7 @@ struct BitswapOutgoingStreamRequest {
     request_timeouts: BitswapRequestTimeouts,
     want_have_probe_trace: BitswapWantHaveProbeTrace,
     peer_transports: PeerTransportLog,
+    asked: Asked,
 }
 
 impl BitswapProtocolFailure {
@@ -8372,7 +8377,8 @@ async fn run_shared_bitswap_swarm(
     set_aside: SetAside,
 ) {
     let mut incoming = select_all(incoming);
-    let mut peer_streams = PeerStreams::new(BITSWAP_INCOMING_STREAM_READ_TIMEOUT);
+    let messages = MessageRoom::default();
+    let mut peer_streams = PeerStreams::new(BITSWAP_INCOMING_STREAM_READ_TIMEOUT, messages.clone());
     let mut fetches = FuturesUnordered::<BoxFuture<'static, Vec<Cid>>>::new();
     let mut pending_incoming = HashMap::<Cid, Vec<PendingIncomingBitswapResult>>::new();
     let mut pending_counts = HashMap::<Cid, usize>::new();
@@ -8650,6 +8656,7 @@ async fn run_shared_bitswap_swarm(
                     let refused = refusals.ask(peer.id, &cids);
                     peer_targets.push(BitswapPeerTarget {
                         refused: Some(refused),
+                        asked: messages.ask(peer.id),
                         id: peer.id,
                         addrs: peer.addrs,
                         candidate_index,
@@ -8807,7 +8814,8 @@ async fn run_shared_bitswap_swarm(
             Some(read) = peer_streams.next(), if !peer_streams.is_empty() => {
                 let peer = read.stream.peer;
                 match read.message {
-                    Ok(Some(BitswapResponse { blocks, block_presences })) => {
+                    // The message has its room until it is handled.
+                    Ok(Some(BitswapResponse { blocks, block_presences, taken: _taken })) => {
                         // Only what was asked of this peer counts: the rest is read and dropped.
                         let mut asked = false;
                         for presence in block_presences {
@@ -9531,6 +9539,7 @@ struct ReceivedBitswapBlock {
 struct BitswapResponse {
     blocks: Vec<ReceivedBitswapBlock>,
     block_presences: Vec<ReceivedBlockPresence>,
+    taken: Option<Taken>,
 }
 
 impl BitswapResponse {
@@ -9644,7 +9653,8 @@ async fn build_bitswap_swarm() -> Result<libp2p::Swarm<BitswapBehaviour>> {
         .authenticate(noise_cfg)
         .multiplex(yamux::Config::default())
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
-    let transport = orivon_ipfs_dns::Transport::new(tcp_transport, orivon_ipfs_dns::Resolver::default());
+    let transport =
+        orivon_ipfs_dns::Transport::new(tcp_transport, orivon_ipfs_dns::Resolver::default());
     // The same noise and yamux upgrades over a circuit; the relay transport is tried first and
     // passes every address that is not a circuit address on to the TCP one.
     let (relay_transport, relay_client) = libp2p::relay::client::new(local_peer_id);
@@ -10334,10 +10344,7 @@ async fn resolve_dnsaddr_hosts(hosts: Vec<String>) -> Vec<(String, Vec<String>)>
     resolved
 }
 
-async fn resolve_dnsaddr_host(
-    resolver: Arc<dyn Names>,
-    host: String,
-) -> (String, Vec<String>) {
+async fn resolve_dnsaddr_host(resolver: Arc<dyn Names>, host: String) -> (String, Vec<String>) {
     let records = provider_name(
         bitswap_dns_lookup_timeout(),
         "dnsaddr",
@@ -10418,10 +10425,7 @@ async fn resolve_dns_ip_hosts(hosts: Vec<String>) -> Vec<(String, Vec<IpAddr>)> 
     resolved
 }
 
-async fn resolve_dns_ip_host(
-    resolver: Arc<dyn Names>,
-    host: String,
-) -> (String, Vec<IpAddr>) {
+async fn resolve_dns_ip_host(resolver: Arc<dyn Names>, host: String) -> (String, Vec<IpAddr>) {
     let addrs = provider_name(
         bitswap_dns_lookup_timeout(),
         "dns_ip",
@@ -11231,6 +11235,7 @@ async fn request_bitswap_blocks_after_connection(
         force_want_block,
         force_want_have,
         refused,
+        asked,
     } = peer;
 
     let attempt_started = Instant::now();
@@ -11352,6 +11357,7 @@ async fn request_bitswap_blocks_after_connection(
             request_timeouts,
             want_have_probe_trace,
             peer_transports,
+            asked,
         },
     );
     let result = tokio::select! {
@@ -11439,7 +11445,9 @@ async fn request_bitswap_blocks(
         request_timeouts,
         want_have_probe_trace,
         peer_transports,
+        asked,
     } = request;
+    let room = &asked.0;
     let mut failures = Vec::new();
     let primary_cid = cids[0];
     let cid_count = cids.len();
@@ -11477,6 +11485,7 @@ async fn request_bitswap_blocks(
                 &protocol_name,
                 request_timeouts,
                 want_have_probe_trace,
+                room,
             )
             .await
             {
@@ -11515,6 +11524,7 @@ async fn request_bitswap_blocks(
             &cids,
             &protocol_name,
             request_timeouts.stream_read,
+            room,
         )
         .await
         {
@@ -11572,6 +11582,7 @@ async fn request_bitswap_block_after_want_have<T>(
     protocol_name: &str,
     request_timeouts: BitswapRequestTimeouts,
     probe_trace: BitswapWantHaveProbeTrace,
+    room: &PeerRoom,
 ) -> std::result::Result<BitswapFetchResult, WantHaveFailure>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -11603,7 +11614,8 @@ where
             )),
         ));
     }
-    let response = match timeout(request_timeouts.want_have, read_bitswap_response(stream)).await {
+    let response = read_bitswap_response(stream, room);
+    let response = match timeout(request_timeouts.want_have, response).await {
         Ok(Ok(response)) => response,
         Ok(Err(err)) => {
             tracing::info!(
@@ -11656,6 +11668,7 @@ where
                 cid,
                 protocol_name,
                 request_timeouts.stream_read,
+                room,
             )
             .await
             .map_err(WantHaveFailure::TryOtherProtocols);
@@ -11748,13 +11761,20 @@ where
             cid,
             protocol_name,
             request_timeouts.stream_read,
+            room,
         )
         .await
         .map_err(WantHaveFailure::TryOtherProtocols);
     }
-    request_bitswap_block_on_stream(stream, cid, protocol_name, request_timeouts.stream_read)
-        .await
-        .map_err(WantHaveFailure::TryOtherProtocols)
+    request_bitswap_block_on_stream(
+        stream,
+        cid,
+        protocol_name,
+        request_timeouts.stream_read,
+        room,
+    )
+    .await
+    .map_err(WantHaveFailure::TryOtherProtocols)
 }
 
 async fn request_bitswap_block_on_stream<T>(
@@ -11762,12 +11782,13 @@ async fn request_bitswap_block_on_stream<T>(
     cid: &Cid,
     protocol_name: &str,
     stream_read_timeout: Duration,
+    room: &PeerRoom,
 ) -> std::result::Result<BitswapFetchResult, BitswapProtocolFailure>
 where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let mut results =
-        request_bitswap_blocks_on_stream(stream, &[*cid], protocol_name, stream_read_timeout)
+        request_bitswap_blocks_on_stream(stream, &[*cid], protocol_name, stream_read_timeout, room)
             .await?;
     let Some(requested_block) = results.requested_blocks.remove(cid) else {
         return Err(BitswapProtocolFailure::other(format!(
@@ -11789,6 +11810,7 @@ async fn request_bitswap_blocks_on_stream<T>(
     cids: &[Cid],
     protocol_name: &str,
     stream_read_timeout: Duration,
+    room: &PeerRoom,
 ) -> std::result::Result<BitswapFetchResults, BitswapProtocolFailure>
 where
     T: AsyncRead + AsyncWrite + Unpin,
@@ -11798,7 +11820,8 @@ where
             "{protocol_name}: write failed: {err}"
         )));
     }
-    let answer = timeout(stream_read_timeout, read_bitswap_answer(stream, cids)).await;
+    let answer = read_bitswap_answer(stream, cids, room);
+    let answer = timeout(stream_read_timeout, answer).await;
     let blocks = match answer {
         Ok(Ok(BitswapAnswer::Blocks(blocks))) => blocks,
         Ok(Ok(BitswapAnswer::DontHave)) => {
@@ -11907,13 +11930,17 @@ enum BitswapAnswer {
     DontHave,
 }
 
-async fn read_bitswap_answer<T>(io: &mut T, wanted: &[Cid]) -> io::Result<BitswapAnswer>
+async fn read_bitswap_answer<T>(
+    io: &mut T,
+    wanted: &[Cid],
+    room: &PeerRoom,
+) -> io::Result<BitswapAnswer>
 where
     T: AsyncRead + Unpin,
 {
     let mut missing = wanted.iter().copied().collect::<BTreeSet<_>>();
     for _ in 0..4 {
-        let response = read_bitswap_response_once(io).await?;
+        let response = read_bitswap_response_once(io, room).await?;
         if !response.blocks.is_empty() {
             return Ok(BitswapAnswer::Blocks(response.blocks));
         }
@@ -11925,12 +11952,12 @@ where
     Ok(BitswapAnswer::Blocks(Vec::new()))
 }
 
-async fn read_bitswap_response<T>(io: &mut T) -> io::Result<BitswapResponse>
+async fn read_bitswap_response<T>(io: &mut T, room: &PeerRoom) -> io::Result<BitswapResponse>
 where
     T: AsyncRead + Unpin,
 {
     for _ in 0..4 {
-        let response = read_bitswap_response_once(io).await?;
+        let response = read_bitswap_response_once(io, room).await?;
         if !response.is_empty() {
             return Ok(response);
         }
@@ -11938,13 +11965,18 @@ where
     Ok(BitswapResponse::default())
 }
 
-async fn read_bitswap_response_once<T>(io: &mut T) -> io::Result<BitswapResponse>
+async fn read_bitswap_response_once<T>(io: &mut T, room: &PeerRoom) -> io::Result<BitswapResponse>
 where
     T: AsyncRead + Unpin,
 {
-    let bytes = read_length_prefixed(io, MAX_BITSWAP_MESSAGE).await?;
+    let len = read_length(io, MAX_BITSWAP_MESSAGE).await?;
+    let taken = room.take(len).await;
+    let bytes = read_announced(io, len).await?;
     let message = BitswapMessage::decode(bytes.as_slice()).map_err(invalid_data)?;
-    Ok(decode_bitswap_response(message))
+    Ok(BitswapResponse {
+        taken: Some(taken),
+        ..decode_bitswap_response(message)
+    })
 }
 
 fn decode_bitswap_response(message: BitswapMessage) -> BitswapResponse {
@@ -11974,6 +12006,7 @@ fn decode_bitswap_response(message: BitswapMessage) -> BitswapResponse {
     BitswapResponse {
         blocks,
         block_presences,
+        taken: None,
     }
 }
 
@@ -12067,7 +12100,7 @@ fn cid_from_bitswap_payload_prefix(prefix: &[u8], data: &[u8]) -> Option<Cid> {
     }
 }
 
-async fn read_length_prefixed<T>(io: &mut T, max_size: usize) -> io::Result<Vec<u8>>
+async fn read_length<T>(io: &mut T, max_size: usize) -> io::Result<usize>
 where
     T: AsyncRead + Unpin,
 {
@@ -12075,6 +12108,13 @@ where
     if len > max_size {
         return Err(invalid_data("bitswap message too large"));
     }
+    Ok(len)
+}
+
+async fn read_announced<T>(io: &mut T, len: usize) -> io::Result<Vec<u8>>
+where
+    T: AsyncRead + Unpin,
+{
     // Memory follows the bytes that arrive, not the length the peer claims.
     let mut bytes = Vec::new();
     AsyncReadExt::take(io, len as u64)
@@ -12201,6 +12241,18 @@ mod bitswap_tests {
     mod own_stream;
 
     use super::*;
+
+    async fn read_length_prefixed<T>(io: &mut T, max_size: usize) -> io::Result<Vec<u8>>
+    where
+        T: AsyncRead + Unpin,
+    {
+        let len = read_length(io, max_size).await?;
+        read_announced(io, len).await
+    }
+
+    fn any_room() -> PeerRoom {
+        MessageRoom::default().of(PeerId::random())
+    }
     use serde::Deserialize;
     use std::ffi::OsStr;
     use std::fs;
@@ -13753,6 +13805,7 @@ mod bitswap_tests {
             &[first, second],
             "/ipfs/bitswap/1.2.0",
             BITSWAP_STREAM_READ_TIMEOUT,
+            &any_room(),
         )
         .await
         .unwrap();
@@ -13823,6 +13876,7 @@ mod bitswap_tests {
             &[first, second],
             "/ipfs/bitswap/1.2.0",
             BITSWAP_STREAM_READ_TIMEOUT,
+            &any_room(),
         )
         .await
         .unwrap();

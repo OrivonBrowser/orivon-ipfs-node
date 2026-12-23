@@ -351,6 +351,10 @@ The names in a Bitswap provider's addresses (`/dnsaddr`, `/dns4`, `/dns6`) are l
 WASI, each for at most 5 s (`ORIVON_IPFS_BITSWAP_DNS_LOOKUP_TIMEOUT_MS`; 0 for no limit). After one `/dnsaddr` lookup got
 no answer in that time none is made for 20 s, and those providers are tried without the names' addresses.
 
+A Bitswap message is of 4 MiB at most, and up to 128 streams that peers opened are read at once besides the node's own. All
+messages being read or handled have 64 MiB together: one that finds no room waits within the time it has. One peer has at
+most 16 MiB of it, and so have all the peers together that were not asked for anything, who also wait behind the others.
+
 The light DHT walks the Amino DHT from six bootstrap peers on a swarm of its own, built for the one
 lookup and dropped after it. A walk is not cut short with the request that started it: it goes on for 15 s after the last
 request waiting for it has gone, at most three such walks at once, and ends by itself at `--dht-query-timeout-secs`.

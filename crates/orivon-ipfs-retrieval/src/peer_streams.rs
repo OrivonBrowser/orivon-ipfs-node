@@ -8,7 +8,8 @@
 //!   stream of the peer that holds the most: the one quiet for longest of those
 //!   that have answered already, then of the others;
 //! - each holds one message at a time, of at most `MAX_BITSWAP_MESSAGE`, in
-//!   memory that grows with the bytes that came, not with the length announced;
+//!   memory that grows with the bytes that came, not with the length announced,
+//!   and all of them together have a [`MessageRoom`];
 //! - a message that has begun has a time limit;
 //! - an open stream does not hold its connection open, and ends with it.
 
@@ -50,18 +51,20 @@ pub(crate) struct PeerStreams<S = Libp2pStream> {
     /// Counts the streams and messages that came.
     turn: u64,
     message_timeout: Duration,
+    room: MessageRoom,
 }
 
 impl<S> PeerStreams<S>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    pub(crate) fn new(message_timeout: Duration) -> Self {
+    pub(crate) fn new(message_timeout: Duration, room: MessageRoom) -> Self {
         Self {
             reads: FuturesUnordered::new(),
             places: HashMap::new(),
             turn: 0,
             message_timeout,
+            room,
         }
     }
 
@@ -121,6 +124,7 @@ where
 
     fn read(&mut self, mut stream: PeerStream<S>, received: Vec<Cid>) {
         let limit = self.message_timeout;
+        let room = self.room.of(stream.peer);
         self.reads.push(Box::pin(async move {
             let PeerStream {
                 stream: io,
@@ -133,7 +137,7 @@ where
                     let cancels = timeout(limit, write_bitswap_cancels(io, &received)).await;
                     *takes_cancels = matches!(cancels, Ok(Ok(())));
                 }
-                read_message(io, limit).await
+                read_message(io, limit, &room).await
             };
             let message = tokio::select! {
                 biased;
@@ -173,7 +177,11 @@ where
 /// The next message, or `None` when the stream ended before one began. Only a
 /// message that has begun is timed: a quiet stream is one the peer keeps for
 /// its next answer.
-async fn read_message<S>(stream: &mut S, limit: Duration) -> io::Result<Option<BitswapResponse>>
+async fn read_message<S>(
+    stream: &mut S,
+    limit: Duration,
+    room: &PeerRoom,
+) -> io::Result<Option<BitswapResponse>>
 where
     S: AsyncRead + Unpin,
 {
@@ -182,7 +190,7 @@ where
         return Ok(None);
     }
     let mut message = AsyncReadExt::chain(&first[..], stream);
-    timeout(limit, read_bitswap_response_once(&mut message))
+    timeout(limit, read_bitswap_response_once(&mut message, room))
         .await
         .unwrap_or_else(|_| {
             Err(io::Error::new(
@@ -198,6 +206,7 @@ mod tests {
     use super::*;
     use futures::channel::mpsc::{unbounded, UnboundedReceiver, UnboundedSender};
     use futures::stream::{IntoAsyncRead, TryStreamExt};
+    use futures::FutureExt as _;
     use std::task::{Context, Poll};
 
     const LIMIT: Duration = Duration::from_millis(50);
@@ -263,7 +272,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stream_is_read_however_long_it_is_quiet() {
-        let mut streams = PeerStreams::new(LIMIT);
+        let mut streams = PeerStreams::new(LIMIT, MessageRoom::default());
         let (peer, stream) = stream();
         streams.add(PeerId::random(), stream);
         for _ in 0..6 {
@@ -283,7 +292,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_message_that_does_not_finish_is_given_up() {
-        let mut streams = PeerStreams::new(LIMIT);
+        let mut streams = PeerStreams::new(LIMIT, MessageRoom::default());
         let (peer, stream) = stream();
         streams.add(PeerId::random(), stream);
         let mut half = message();
@@ -299,9 +308,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_message_with_no_room_waits_unread_and_within_its_time() {
+        let room = MessageRoom::default();
+        let other = PeerId::random();
+        for makes_room in [true, false] {
+            let mut full = Vec::new();
+            while let Some(taken) = room.of(other).take(MAX_BITSWAP_MESSAGE).now_or_never() {
+                full.push(taken);
+            }
+            let mut streams = PeerStreams::new(LIMIT, room.clone());
+            let (peer, stream) = stream();
+            streams.add(PeerId::random(), stream);
+            peer.unbounded_send(Ok(message())).unwrap();
+            assert!(timeout(LIMIT / 2, streams.next()).await.is_err());
+
+            if makes_room {
+                full.pop();
+            }
+
+            let read = streams.next().await.unwrap().message;
+            assert_eq!(read.is_ok(), makes_room);
+            assert!(!makes_room || read.unwrap().unwrap().taken.is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn a_peer_that_does_not_read_its_own_stream_is_still_heard() {
         let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, b"a block");
-        let mut streams = PeerStreams::new(LIMIT);
+        let mut streams = PeerStreams::new(LIMIT, MessageRoom::default());
         let (peer, mut stream) = stream();
         stream.read_by_peer = false;
         streams.add(PeerId::random(), stream);
@@ -317,7 +351,7 @@ mod tests {
     #[tokio::test]
     async fn one_stream_too_many_takes_the_place_of_the_least_missed() {
         let (greedy, other) = (PeerId::random(), PeerId::random());
-        let mut streams = PeerStreams::new(LIMIT);
+        let mut streams = PeerStreams::new(LIMIT, MessageRoom::default());
         let mut peers = Vec::new();
         for n in 0..MAX_PEER_STREAMS {
             let (peer, stream) = stream();

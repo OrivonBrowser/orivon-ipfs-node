@@ -12,3 +12,6 @@ libp2p.workspace = true
 orivon-ipfs-namesys.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
