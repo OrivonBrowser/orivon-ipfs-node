@@ -42,20 +42,24 @@ several routers are asked at once and their answers merged.
 
 ### Name resolution on WASI (what a host must allow)
 
-The libp2p swarms (the light DHT, the Bitswap client and the serve swarm) resolve `/dns4`, `/dns6`
-and `/dnsaddr` names themselves, with a resolver that talks to two name servers over TCP and never
-over UDP: `1.1.1.1:53` and `1.0.0.1:53` (`orivon_ipfs_dns::tcp_resolver_config()`, one config shared
-by the three swarms; builds for other targets are unchanged). A host that runs this
-node therefore has to allow outgoing TCP connections to exactly those two addresses. It needs no
-UDP grant: a datagram a host refuses is dropped without an error, which looks like a name that never
-answers. A host that names the port, as Orivon does (port 53 is reserved there), names `1.1.1.1:53`
-and `1.0.0.1:53`. Without the grant no `/dnsaddr` bootstrap name resolves; the node still dials the
-one bootstrap peer given as a literal address, `/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ`
-(the only literal-address peer in Kubo's default bootstrap list), which needs no lookup.
+Two things answer a name, and no name server is asked directly:
 
-The HTTP client (DNS-over-HTTPS, delegated routing, an HTTP provider) is a separate path: it resolves
-its host names through the host's own `ip-name-lookup`, and needs that and a TCP connect to the
-server it names.
+- the host's `ip-name-lookup` for every IP address: `/dns`, `/dns4` and `/dns6` in a peer's address, and the servers the
+  HTTP client talks to (DNS-over-HTTPS, delegated routing, an HTTP provider). It is asked without blocking, so one slow
+  name does not hold the node's only thread (`crates/orivon-ipfs-namesys/src/host_lookup.rs`);
+- `cloudflare-dns.com` over DNS-over-HTTPS for the TXT records behind `/dnsaddr`, as for DNSLink.
+
+A host that runs this node allows `ip-name-lookup` and outgoing TCP connections. It needs no UDP grant and none for port
+53. The three libp2p swarms (the light DHT, the Bitswap client and the serve swarm) share this in
+`crates/orivon-ipfs-dns`; builds for other targets keep libp2p's own resolver. For one dial every name is asked, and up
+to eight addresses are dialled, at the same time; it makes at most 32 lookups, nested `/dnsaddr` names included, and 16
+dials, and takes at most 16 addresses from one name. A name in front of a WebSocket or QUIC address is not looked up:
+this build cannot dial one.
+
+Where `cloudflare-dns.com` cannot be reached no `/dnsaddr` bootstrap name resolves. The addresses each one gave earlier
+in the same run are dialled at once beside the new lookup, and the bootstrap peer given as a literal address,
+`/ip4/104.131.131.82/tcp/4001/p2p/QmaCpDMGvV2BGHeYERUEnRQAwe3N8SzbUtfsmvsqQLuvuJ` (the only one in Kubo's default
+bootstrap list), needs no lookup. A bootstrap peer listed with several addresses is dialled at all of them.
 
 ## Extra trusted roots
 
@@ -310,7 +314,7 @@ opaque key of 1 to 128 characters of `[A-Za-z0-9_-]`; anything else, or two of t
 - Without the header the block is fetched and served, and nothing is read from or kept in the store.
   Such requests never share an in-flight fetch either.
 - Shared across partitions, on purpose and short-lived: the provider cache (5 minutes, 30 seconds
-  for "none found"), the set-aside servers and peers (in memory only), the warm peers, and the connections. A caller that wants
+  for "none found"), the provider walks under way and what they found, the set-aside servers and peers (in memory only), the warm peers, and the connections. A caller that wants
   those unobservable has to account for them.
 - `blocks.db` carries a schema version in its `metadata` table. A database with another version is
   dropped and recreated; it is only a cache.
@@ -340,12 +344,18 @@ found": it is made once more, both ending within 30 s of the request. A raw bloc
 with `503` and `Retry-After: 1` when the lookup did not finish or the block is still arriving; the
 transfer goes on, and the next request for the block joins it.
 
-The names in a Bitswap provider's addresses (`/dnsaddr`, `/dns4`, `/dns6`) are looked up at one DNS-over-HTTPS
-server, each for at most 5 s (`ORIVON_IPFS_BITSWAP_DNS_LOOKUP_TIMEOUT_MS`; 0 for no limit). After one lookup got no
-answer in that time none is made for 20 s, and those providers are tried without the names' addresses.
+The names in a Bitswap provider's addresses (`/dnsaddr`, `/dns4`, `/dns6`) are looked up as said in Name resolution on
+WASI, each for at most 5 s (`ORIVON_IPFS_BITSWAP_DNS_LOOKUP_TIMEOUT_MS`; 0 for no limit). After one `/dnsaddr` lookup got
+no answer in that time none is made for 20 s, and those providers are tried without the names' addresses.
 
 The light DHT walks the Amino DHT from six bootstrap peers on a swarm of its own, built for the one
-lookup and dropped after it. The walk asks ten peers at a time, holds up to 64 connections and 32
+lookup and dropped after it. A walk is not cut short with the request that started it: it goes on for 15 s after the last
+request waiting for it has gone, at most three such walks at once, and ends by itself at `--dht-query-timeout-secs`.
+The next request for the same content joins it. What it finds with nobody waiting is kept in memory for five minutes, for
+32 contents, and is the next request's answer. A walk nobody waits for that has reached none but the bootstrap peers
+gives its connections to the next lookup, whatever that is for. It is dropped at once when the block came from
+elsewhere. A walk that got no further than the bootstrap peers and found nobody counts as unfinished, not as "none
+found". The walk asks ten peers at a time, holds up to 64 connections and 32
 dials in progress, gives a dial 5 seconds and closes a connection 5 seconds after its last request:
 most peers a walk meets never answer, and a limit it reaches fails the dials that follow, which keeps
 the walk from the peers nearest the key. A provider that is itself a DHT client (a node behind a
@@ -378,4 +388,6 @@ dropped as soon as one answers with providers. An empty answer from the service 
 - The HTTP client resolves names with the host's resolver (`ip-name-lookup`). On a network that
   answers the default delegated service's name with another address, that lookup fails with a
   certificate error and `auto` relies on the DHT.
+- On a network that drops `cloudflare-dns.com` the first walk of a run starts from the one bootstrap peer that has a
+  literal address.
 - A provider lookup that finds nothing is remembered for 30 seconds.

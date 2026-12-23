@@ -16,6 +16,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 pub mod extra_roots;
+pub mod host_lookup;
 pub mod pieces;
 #[cfg(any(test, feature = "test-tls"))]
 pub mod test_tls;

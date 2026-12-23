@@ -49,6 +49,8 @@ reqwest.workspace = true
 
 [target.'cfg(target_os = "wasi")'.dependencies]
 serde_json.workspace = true
+# The host's name lookup, asked without holding the only thread (src/host_lookup.rs).
+wasip2 = "1"
 
 [features]
 test-tls = ["dep:rcgen"]

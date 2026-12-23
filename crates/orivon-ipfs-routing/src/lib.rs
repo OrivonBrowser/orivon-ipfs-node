@@ -6,6 +6,7 @@ use libp2p::kad::{
     QueryResult,
 };
 use libp2p::multiaddr::Protocol;
+use libp2p::swarm::dial_opts::{DialOpts, PeerCondition};
 use libp2p::swarm::{NetworkBehaviour, SwarmEvent};
 use libp2p::{connection_limits, identify, noise, ping, yamux, Multiaddr, PeerId};
 use orivon_ipfs_namesys::{
@@ -13,12 +14,10 @@ use orivon_ipfs_namesys::{
 };
 // The `libp2p` facade doesn't re-export `tcp`/`dns`/`tls` for ANY wasm32
 // target (see the Cargo.toml comment on the direct wasi dependencies
-// below); build_dht_swarm's wasi arm depends on libp2p-tcp/libp2p-dns
-// directly instead, and drops the TLS security upgrade (noise only there).
+// below); build_named_dht_swarm depends on libp2p-tcp directly there and has
+// the names of orivon-ipfs-dns, and drops the TLS security upgrade (noise only).
 #[cfg(not(target_os = "wasi"))]
 use libp2p::{tcp, tls, SwarmBuilder};
-#[cfg(target_os = "wasi")]
-use libp2p_dns as dns;
 #[cfg(target_os = "wasi")]
 use libp2p_tcp as tcp;
 use serde::Deserialize;
@@ -290,6 +289,7 @@ impl RoutingStatsHandle {
 }
 
 mod answers;
+mod walks;
 
 use answers::Gathering;
 pub use answers::{Answers, LaterAnswers, Lookup, Transports};
@@ -366,6 +366,16 @@ impl ProviderRoutingClient {
             Ok(Ok(providers)) => providers.into(),
             Ok(Err(err)) => Answers::cut_short(err.to_string()),
             Err(_) => Answers::cut_short(RoutingError::WalkUnfinished.to_string()),
+        }
+    }
+
+    /// The block was fetched: what the network is still being asked about it is not needed.
+    pub fn no_longer_needed(&self, cid: &Cid) {
+        match self {
+            Self::Offline | Self::Delegated(_) => {}
+            Self::Auto(client) => client.dht.walks.no_longer_needed(cid),
+            Self::LightDht(client) => client.walks.no_longer_needed(cid),
+            Self::Observed { inner, .. } => inner.no_longer_needed(cid),
         }
     }
 
@@ -837,6 +847,9 @@ impl AutoRoutingClient {
             }
         }
         if let Some((mut providers, from_dht)) = found {
+            if !from_dht {
+                self.dht.walks.no_longer_needed(cid);
+            }
             if from_dht {
                 let heard = match delegated_done {
                     Some(Ok(heard)) => heard,
@@ -983,30 +996,51 @@ impl AutoRoutingClient {
 
 #[derive(Debug, Clone)]
 pub struct LightDhtClient {
-    bootstrap_peers: Vec<String>,
+    /// The peers every walk starts from, each with every address it is known at.
+    starting_peers: Vec<(PeerId, Vec<Multiaddr>)>,
+    /// What answers the names in peers' addresses; without it, libp2p's own resolver does.
+    names: Option<orivon_ipfs_dns::Resolver>,
     query_timeout: Duration,
     max_providers: usize,
+    /// Shared by every clone.
+    walks: walks::Walks,
 }
 
 impl Default for LightDhtClient {
     fn default() -> Self {
-        Self {
-            bootstrap_peers: DEFAULT_BOOTSTRAP_PEERS
+        Self::new(
+            DEFAULT_BOOTSTRAP_PEERS
                 .iter()
                 .map(|peer| (*peer).to_string())
                 .collect(),
-            query_timeout: DEFAULT_DHT_QUERY_TIMEOUT,
-            max_providers: DEFAULT_MAX_DHT_PROVIDERS,
-        }
+        )
     }
 }
 
 impl LightDhtClient {
+    /// `bootstrap_peers` are `<address>/p2p/<peer id>`. A peer listed with several addresses is
+    /// dialled at all of them.
     pub fn new(bootstrap_peers: Vec<String>) -> Self {
-        Self {
-            bootstrap_peers,
-            ..Self::default()
+        let client = Self {
+            starting_peers: starting_peers(&bootstrap_peers),
+            names: None,
+            query_timeout: DEFAULT_DHT_QUERY_TIMEOUT,
+            max_providers: DEFAULT_MAX_DHT_PROVIDERS,
+            walks: walks::Walks::default(),
+        };
+        if cfg!(target_os = "wasi") {
+            client.with_names(orivon_ipfs_dns::Resolver::default())
+        } else {
+            client
         }
+    }
+
+    /// Has `names` answer every name in a peer's address, and keep what those of the starting
+    /// peers gave.
+    fn with_names(mut self, names: orivon_ipfs_dns::Resolver) -> Self {
+        let starting = self.starting_peers.iter().flat_map(|(_, addrs)| addrs);
+        self.names = Some(names.remembering(starting));
+        self
     }
 
     pub fn with_query_timeout(mut self, timeout: Duration) -> Self {
@@ -1025,7 +1059,7 @@ impl LightDhtClient {
 
     pub async fn providers(&self, cid: &Cid) -> Result<Vec<Provider>> {
         let started = Instant::now();
-        let result = self.providers_inner(cid).await;
+        let result = self.walks.providers(self, cid).await;
         match &result {
             Ok(providers) => tracing::info!(
                 phase = "dht_provider_lookup",
@@ -1049,7 +1083,8 @@ impl LightDhtClient {
         result
     }
 
-    async fn providers_inner(&self, cid: &Cid) -> Result<Vec<Provider>> {
+    /// One walk, to its end or until it is asked for its swarm.
+    async fn walk(&self, cid: &Cid, mut reins: walks::Reins) -> Result<Vec<Provider>> {
         let started = Instant::now();
         let mut swarm = self.bootstrapped_swarm().await?;
         let swarm_ready_ms = started.elapsed().as_millis();
@@ -1067,6 +1102,18 @@ impl LightDhtClient {
 
         loop {
             tokio::select! {
+                biased;
+                asked = &mut reins.hand_over => {
+                    // Let go without a taker: nobody needs it.
+                    let Ok(asked) = asked else {
+                        return Err(RoutingError::WalkUnfinished);
+                    };
+                    if let Some(mut query) = swarm.behaviour_mut().kad.query_mut(&query_id) {
+                        query.finish();
+                    }
+                    asked.give(swarm);
+                    return Err(RoutingError::WalkUnfinished);
+                }
                 _ = &mut deadline => {
                     break;
                 }
@@ -1076,6 +1123,11 @@ impl LightDhtClient {
                 }
                 event = swarm.select_next_some() => {
                     walk.observe(&event, started);
+                    if let SwarmEvent::ConnectionEstablished { peer_id, .. } = &event {
+                        if !self.starts_from(peer_id) {
+                            reins.under_way.store(true, Ordering::Relaxed);
+                        }
+                    }
                     let Some(kad::Event::OutboundQueryProgressed { id, result, stats, .. }) = dht_event(event) else {
                         continue;
                     };
@@ -1130,6 +1182,10 @@ impl LightDhtClient {
             }
         }
 
+        let stuck_at_the_start = walk.failures > 0 && !reins.under_way.load(Ordering::Relaxed);
+        // What is left is this walk's own: its swarm is not to be had any more.
+        reins.under_way.store(true, Ordering::Relaxed);
+        drop(reins);
         let found = provider_ids.len();
         let providers = providers_from_dht(&mut swarm, &key, provider_ids, self.max_providers)?;
         let without_addresses = providers.iter().filter(|p| p.addrs.is_empty()).count();
@@ -1143,8 +1199,11 @@ impl LightDhtClient {
             found,
             without_addresses,
         );
-        // Nobody answered, or time ran out: the walk has not shown there is nobody.
-        if providers.is_empty() && (ended == "deadline" || walk.successes == 0) {
+        // Nobody answered, or time ran out, or no peer beyond those it started from could be
+        // reached: the walk has not shown there is nobody.
+        if providers.is_empty()
+            && (ended == "deadline" || walk.successes == 0 || stuck_at_the_start)
+        {
             return Err(RoutingError::WalkUnfinished);
         }
         Ok(providers)
@@ -1202,28 +1261,62 @@ impl LightDhtClient {
         Ok(records)
     }
 
-    async fn bootstrapped_swarm(&self) -> Result<libp2p::Swarm<DhtBehaviour>> {
-        let mut swarm = build_dht_swarm(self.query_timeout).await?;
-        let mut bootstrap_count = 0usize;
-        for addr in &self.bootstrap_peers {
-            let Some((peer, addr)) = parse_p2p_multiaddr(addr) else {
-                tracing::debug!(addr, "ignoring invalid DHT bootstrap peer");
-                continue;
-            };
-            swarm.behaviour_mut().kad.add_address(&peer, addr.clone());
-            swarm.add_peer_address(peer, addr.clone());
-            if let Ok(dial_addr) = addr.with_p2p(peer) {
-                if let Err(err) = swarm.dial(dial_addr) {
-                    tracing::debug!(peer = %peer, error = %err, "DHT bootstrap dial rejected");
-                }
-            }
-            bootstrap_count += 1;
-        }
-        if bootstrap_count == 0 {
+    /// A swarm with the starting peers dialled: that of a walk nobody waits for and that got no
+    /// further, with whatever it has connected by now, or a new one.
+    async fn bootstrapped_swarm(&self) -> Result<walks::Swarm> {
+        if self.starting_peers.is_empty() {
             return Err(RoutingError::Dht("no valid DHT bootstrap peers".into()));
+        }
+        let mut swarm = match self.walks.take_over().await {
+            Some(swarm) => {
+                tracing::info!(
+                    phase = "dht_swarm_taken_over",
+                    connected = swarm.connected_peers().count()
+                );
+                swarm
+            }
+            None => match &self.names {
+                Some(names) => build_named_dht_swarm(self.query_timeout, names.clone())?,
+                #[cfg(not(target_os = "wasi"))]
+                None => build_dht_swarm(self.query_timeout).await?,
+                #[cfg(target_os = "wasi")]
+                None => return Err(RoutingError::Dht("no resolver of peers' names".into())),
+            },
+        };
+        for (peer, addrs) in &self.starting_peers {
+            for addr in addrs {
+                swarm.behaviour_mut().kad.add_address(peer, addr.clone());
+                swarm.add_peer_address(*peer, addr.clone());
+            }
+            let dial = DialOpts::peer_id(*peer)
+                .condition(PeerCondition::DisconnectedAndNotDialing)
+                .addresses(addrs.clone())
+                .build();
+            if let Err(err) = swarm.dial(dial) {
+                tracing::debug!(peer = %peer, error = %err, "DHT bootstrap dial rejected");
+            }
         }
         Ok(swarm)
     }
+
+    fn starts_from(&self, peer: &PeerId) -> bool {
+        self.starting_peers.iter().any(|(starting, _)| starting == peer)
+    }
+}
+
+fn starting_peers(bootstrap_peers: &[String]) -> Vec<(PeerId, Vec<Multiaddr>)> {
+    let mut starting: Vec<(PeerId, Vec<Multiaddr>)> = Vec::new();
+    for text in bootstrap_peers {
+        let Some((peer, addr)) = parse_p2p_multiaddr(text) else {
+            tracing::debug!(addr = text, "ignoring invalid DHT bootstrap peer");
+            continue;
+        };
+        match starting.iter_mut().find(|(known, _)| *known == peer) {
+            Some((_, addrs)) => addrs.push(addr),
+            None => starting.push((peer, vec![addr])),
+        }
+    }
+    starting
 }
 
 #[derive(Debug, Clone)]
@@ -1757,19 +1850,20 @@ async fn build_dht_swarm(query_timeout: Duration) -> Result<libp2p::Swarm<DhtBeh
 // fits wasm32-wasip2 (real sockets, no browser -- see the Cargo.toml/import
 // comments above). The pieces underneath the sugar (`Swarm::new`,
 // `libp2p_swarm::Config::with_executor`, `libp2p_tcp::tokio::Transport`,
-// `libp2p_dns::tokio::Transport`) are each only `feature = "tokio"` gated,
-// not wasm32-gated, so this reassembles the same TCP -> noise -> yamux,
-// then DNS transport by hand, with a closure over `tokio::spawn` standing
-// in for the sugar's own `TokioExecutor` (itself wasi-excluded upstream,
+// orivon-ipfs-dns's transport for names) all build there, so this
+// reassembles the same TCP -> noise -> yamux, then names, by hand, with a
+// closure over `tokio::spawn` standing in for the sugar's own `TokioExecutor` (itself wasi-excluded upstream,
 // same reason). No TLS (`with_tcp`'s `(tls::Config::new, noise::Config::new)`
 // pair relies on `SelectSecurityUpgrade`, a type private to libp2p's own
 // builder module) -- noise-only authentication, which real bootstrap peers
 // support as well as TLS. No QUIC (`libp2p-quic` has no wasm32 backend at
 // all, gated the same way `with_quic` is) and no `with_connection_timeout`
 // sugar (replicated directly via `TransportTimeout`, the same wrapper it
-// uses internally).
-#[cfg(target_os = "wasi")]
-async fn build_dht_swarm(query_timeout: Duration) -> Result<libp2p::Swarm<DhtBehaviour>> {
+// uses internally). Builds on every target, so that the tests walk with it.
+fn build_named_dht_swarm(
+    query_timeout: Duration,
+    names: orivon_ipfs_dns::Resolver,
+) -> Result<libp2p::Swarm<DhtBehaviour>> {
     use libp2p::core::muxing::StreamMuxerBox;
     use libp2p::core::transport::timeout::TransportTimeout;
     use libp2p::core::transport::Transport;
@@ -1787,11 +1881,7 @@ async fn build_dht_swarm(query_timeout: Duration) -> Result<libp2p::Swarm<DhtBeh
         .authenticate(noise_cfg)
         .multiplex(yamux::Config::default())
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
-    let transport = dns::tokio::Transport::custom(
-        tcp_transport,
-        orivon_ipfs_dns::tcp_resolver_config(),
-        dns::ResolverOpts::default(),
-    );
+    let transport = orivon_ipfs_dns::Transport::new(tcp_transport, names);
     // The same noise and yamux upgrades over a circuit; the relay transport is tried first and
     // passes every address that is not a circuit address on to the TCP one.
     let (relay_transport, relay_client) = libp2p::relay::client::new(local_peer_id);
@@ -2171,6 +2261,8 @@ fn lookup_http_client(_silence: Duration, _ceiling: Duration) -> HttpClient {}
 
 #[cfg(test)]
 mod lookup_tests;
+#[cfg(test)]
+mod walk_tests;
 
 #[cfg(test)]
 mod tests {

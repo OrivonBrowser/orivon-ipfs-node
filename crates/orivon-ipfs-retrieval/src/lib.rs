@@ -22,7 +22,7 @@ use orivon_ipfs_core::{
     block_data_range, verify_block, Block, BlockProvider, CoreError, Result as CoreResult,
     CODEC_DAG_PB, DEFAULT_MAX_BLOCK_SIZE, HASH_IDENTITY, HASH_SHA2_256,
 };
-use orivon_ipfs_namesys::{CloudflareDohResolver, DnsTxtResolver};
+use orivon_ipfs_dns::Names;
 use orivon_ipfs_routing::{Provider, ProviderRoutingClient, Transports};
 use orivon_ipfs_store::{
     BlockPartition, CachedProviderRecord, SqliteBlockStore, PROVIDER_CACHE_TTL,
@@ -31,15 +31,13 @@ use orivon_ipfs_store::{
 use set_aside::{SetAside, Standing};
 // See orivon-ipfs-routing/src/lib.rs: the `libp2p` facade doesn't
 // re-export `tcp`/`dns`/`tls`/`websocket` for ANY wasm32 target.
-// build_bitswap_swarm's wasi arm depends on libp2p-tcp/libp2p-dns directly
-// instead, drops the TLS security upgrade (noise only) and drops the extra
+// build_bitswap_swarm's wasi arm depends on libp2p-tcp directly and has the
+// names of orivon-ipfs-dns instead, drops the TLS security upgrade (noise only) and drops the extra
 // WebSocket transport entirely (libp2p-websocket has no wasm32 backend, and
 // it is only an additional `or_transport` alongside plain TCP, never the
 // only path to a peer).
 #[cfg(not(target_os = "wasi"))]
 use libp2p::{tcp, tls, websocket, SwarmBuilder};
-#[cfg(target_os = "wasi")]
-use libp2p_dns as dns;
 use libp2p_stream::{Control as StreamControl, IncomingStreams};
 #[cfg(target_os = "wasi")]
 use libp2p_tcp as tcp;
@@ -900,7 +898,10 @@ impl HttpRetriever {
             .await;
         loop {
             let err = match result {
-                Ok(fetched) => return Ok(fetched),
+                Ok(fetched) => {
+                    self.routing.no_longer_needed(cid);
+                    return Ok(fetched);
+                }
                 Err(err) => err,
             };
             cut_short |= ask.cut_short.load(Ordering::Relaxed);
@@ -9643,11 +9644,7 @@ async fn build_bitswap_swarm() -> Result<libp2p::Swarm<BitswapBehaviour>> {
         .authenticate(noise_cfg)
         .multiplex(yamux::Config::default())
         .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
-    let transport = dns::tokio::Transport::custom(
-        tcp_transport,
-        orivon_ipfs_dns::tcp_resolver_config(),
-        dns::ResolverOpts::default(),
-    );
+    let transport = orivon_ipfs_dns::Transport::new(tcp_transport, orivon_ipfs_dns::Resolver::default());
     // The same noise and yamux upgrades over a circuit; the relay transport is tried first and
     // passes every address that is not a circuit address on to the TCP one.
     let (relay_transport, relay_client) = libp2p::relay::client::new(local_peer_id);
@@ -10317,7 +10314,7 @@ async fn prefetch_bitswap_dns_expansions(
 }
 
 async fn resolve_dnsaddr_hosts(hosts: Vec<String>) -> Vec<(String, Vec<String>)> {
-    let resolver = Arc::new(CloudflareDohResolver::default());
+    let resolver = orivon_ipfs_dns::names();
     let mut pending = FuturesUnordered::<BoxFuture<'static, (String, Vec<String>)>>::new();
     let mut hosts = hosts.into_iter();
     for _ in 0..BITSWAP_DNS_PREFETCH_CONCURRENCY {
@@ -10338,30 +10335,37 @@ async fn resolve_dnsaddr_hosts(hosts: Vec<String>) -> Vec<(String, Vec<String>)>
 }
 
 async fn resolve_dnsaddr_host(
-    resolver: Arc<CloudflareDohResolver>,
+    resolver: Arc<dyn Names>,
     host: String,
 ) -> (String, Vec<String>) {
-    let lookup = format!("_dnsaddr.{host}");
     let records = provider_name(
         bitswap_dns_lookup_timeout(),
         "dnsaddr",
+        true,
         &host,
-        resolver.txt_lookup(&lookup),
+        resolver.dnsaddr_records(&host),
     )
     .await;
     (host, dnsaddr_records(records))
 }
 
-/// When the resolver of provider names was last silent, and until when no
+/// Whether every IP address of a provider's name comes from the server its
+/// `/dnsaddr` records come from. The host of a WASI build asks elsewhere too,
+/// so there one silent name says nothing about the next.
+const DNS_IP_FROM_ONE_SERVER: bool = cfg!(not(target_os = "wasi"));
+
+/// When the server of provider names was last silent, and until when no
 /// lookup waits for it: it is one server, silent for every name alike.
 static PROVIDER_RESOLVER_SILENT_UNTIL: std::sync::Mutex<Option<Instant>> =
     std::sync::Mutex::new(None);
 
 /// One name of a provider, or nothing where the resolver has none, or gives no
-/// answer within `limit`, or gave none a moment ago.
+/// answer within `limit`, or gave none a moment ago where `one_server` has them
+/// all.
 async fn provider_name<T: Default, E>(
     limit: Option<Duration>,
     lookup_kind: &'static str,
+    one_server: bool,
     host: &str,
     lookup: impl std::future::Future<Output = std::result::Result<T, E>>,
 ) -> T {
@@ -10373,13 +10377,15 @@ async fn provider_name<T: Default, E>(
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     };
-    if silent_until().is_some_and(|until| Instant::now() < until) {
+    if one_server && silent_until().is_some_and(|until| Instant::now() < until) {
         return T::default();
     }
     match timeout(limit, lookup).await {
         Ok(found) => found.unwrap_or_default(),
         Err(_) => {
-            *silent_until() = Some(Instant::now() + PROVIDER_RESOLVER_REST);
+            if one_server {
+                *silent_until() = Some(Instant::now() + PROVIDER_RESOLVER_REST);
+            }
             tracing::info!(
                 phase = "bitswap_dns_lookup_timeout",
                 lookup_kind,
@@ -10392,7 +10398,7 @@ async fn provider_name<T: Default, E>(
 }
 
 async fn resolve_dns_ip_hosts(hosts: Vec<String>) -> Vec<(String, Vec<IpAddr>)> {
-    let resolver = Arc::new(CloudflareDohResolver::default());
+    let resolver = orivon_ipfs_dns::names();
     let mut pending = FuturesUnordered::<BoxFuture<'static, (String, Vec<IpAddr>)>>::new();
     let mut hosts = hosts.into_iter();
     for _ in 0..BITSWAP_DNS_PREFETCH_CONCURRENCY {
@@ -10413,14 +10419,15 @@ async fn resolve_dns_ip_hosts(hosts: Vec<String>) -> Vec<(String, Vec<IpAddr>)> 
 }
 
 async fn resolve_dns_ip_host(
-    resolver: Arc<CloudflareDohResolver>,
+    resolver: Arc<dyn Names>,
     host: String,
 ) -> (String, Vec<IpAddr>) {
     let addrs = provider_name(
         bitswap_dns_lookup_timeout(),
         "dns_ip",
+        DNS_IP_FROM_ONE_SERVER,
         &host,
-        resolver.ip_lookup(&host),
+        resolver.addresses(&host),
     )
     .await;
     (host, addrs)
@@ -10431,7 +10438,7 @@ async fn expand_provider_multiaddrs(
     dnsaddr_cache: &mut DnsaddrCache,
     dns_ip_cache: &mut DnsIpCache,
 ) -> Vec<String> {
-    let resolver = CloudflareDohResolver::default();
+    let resolver = orivon_ipfs_dns::names();
     let mut expanded_dnsaddr = Vec::new();
 
     for addr in addrs {
@@ -10451,11 +10458,7 @@ async fn expand_provider_multiaddrs(
             expanded_dnsaddr.extend(entry.records.iter().cloned());
             continue;
         }
-        let lookup = format!("_dnsaddr.{host}");
-        let records = match resolver.txt_lookup(&lookup).await {
-            Ok(records) => dnsaddr_records(records),
-            Err(_) => Vec::new(),
-        };
+        let (_, records) = resolve_dnsaddr_host(resolver.clone(), host.to_string()).await;
         tracing::info!(
             phase = "bitswap_dnsaddr_expand",
             host,
@@ -10493,35 +10496,21 @@ async fn expand_provider_multiaddrs(
             entry.log_as_cached = true;
             entry.addrs.clone()
         } else {
-            match resolver.ip_lookup(&dns_name).await {
-                Ok(addrs) => {
-                    tracing::info!(
-                        phase = "bitswap_dns_multiaddr_expand",
-                        host = %dns_name,
-                        cached = false,
-                        ip_count = addrs.len()
-                    );
-                    dns_ip_cache.insert(
-                        dns_name.clone(),
-                        CachedDnsIpRecords {
-                            addrs: addrs.clone(),
-                            log_as_cached: true,
-                        },
-                    );
-                    addrs
-                }
-                Err(_) => {
-                    dns_ip_cache.insert(
-                        dns_name.clone(),
-                        CachedDnsIpRecords {
-                            addrs: Vec::new(),
-                            log_as_cached: true,
-                        },
-                    );
-                    expanded.push(addr);
-                    continue;
-                }
-            }
+            let (_, addrs) = resolve_dns_ip_host(resolver.clone(), dns_name.clone()).await;
+            tracing::info!(
+                phase = "bitswap_dns_multiaddr_expand",
+                host = %dns_name,
+                cached = false,
+                ip_count = addrs.len()
+            );
+            dns_ip_cache.insert(
+                dns_name.clone(),
+                CachedDnsIpRecords {
+                    addrs: addrs.clone(),
+                    log_as_cached: true,
+                },
+            );
+            addrs
         };
         if addrs.is_empty() {
             expanded.push(addr);
@@ -16331,7 +16320,7 @@ mod bitswap_tests {
         let limit = Duration::from_millis(200);
         let silent = |host: &'static str| {
             let never = std::future::pending::<std::result::Result<Vec<String>, ()>>();
-            provider_name(Some(limit), "dnsaddr", host, never)
+            provider_name(Some(limit), "dnsaddr", true, host, never)
         };
         let started = Instant::now();
 
@@ -16339,10 +16328,14 @@ mod bitswap_tests {
         assert!(started.elapsed() >= limit);
         assert!(silent("b.example").await.is_empty());
         assert!(started.elapsed() < limit * 2);
+        // The host's own lookup is another matter.
+        let found = async { Ok::<_, ()>(vec!["192.0.2.1".to_string()]) };
+        let found = provider_name(Some(limit), "dns_ip", false, "c.example", found).await;
+        assert_eq!(found.len(), 1);
 
         *PROVIDER_RESOLVER_SILENT_UNTIL.lock().unwrap() = None;
         let found = async { Ok::<_, ()>(vec!["dnsaddr=/ip4/192.0.2.1".to_string()]) };
-        let found = provider_name(Some(limit), "dnsaddr", "c.example", found).await;
+        let found = provider_name(Some(limit), "dnsaddr", true, "c.example", found).await;
         assert_eq!(found.len(), 1);
     }
 

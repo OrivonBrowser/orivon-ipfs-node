@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 cid.workspace = true
 orivon-ipfs-core.workspace = true
+orivon-ipfs-dns.workspace = true
 orivon-ipfs-namesys.workspace = true
 orivon-ipfs-routing.workspace = true
 orivon-ipfs-store.workspace = true
@@ -31,9 +32,6 @@ reqwest.workspace = true
 
 [target.'cfg(target_os = "wasi")'.dependencies]
 libp2p-tcp = { version = "0.44.1", features = ["tokio"] }
-libp2p-dns = { version = "0.44.0", features = ["tokio"] }
-# The DNS transport below resolves over TCP only, because a host grants no UDP (see orivon-ipfs-dns).
-orivon-ipfs-dns.workspace = true
 
 [dev-dependencies]
 orivon-ipfs-namesys = { workspace = true, features = ["test-tls"] }
