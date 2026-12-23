@@ -13,14 +13,19 @@ use tokio::sync::Notify;
 
 use super::*;
 
-/// `/dnsaddr` records; a name that has none is one the network lets no answer through for.
+/// `/dnsaddr` records; a name that has none is one the network lets no answer through for. `asked`
+/// counts the lookups of names that stand for this computer.
 #[derive(Debug, Default)]
-struct Records(Mutex<HashMap<String, String>>);
+struct Records(Mutex<HashMap<String, String>>, AtomicUsize);
 
 #[async_trait::async_trait]
 impl Names for Records {
-    async fn addresses(&self, _: &str) -> std::result::Result<Vec<IpAddr>, String> {
-        futures::future::pending().await
+    async fn addresses(&self, host: &str) -> std::result::Result<Vec<IpAddr>, String> {
+        if host != "here.test" {
+            return futures::future::pending().await;
+        }
+        self.1.fetch_add(1, Ordering::Relaxed);
+        Ok(vec![IpAddr::from([127, 0, 0, 1])])
     }
 
     async fn dnsaddr_records(&self, host: &str) -> std::result::Result<Vec<String>, String> {
@@ -85,6 +90,11 @@ struct Reached {
 impl Reached {
     fn listed(&self) -> String {
         format!("{}/p2p/{}", self.addr, self.id)
+    }
+
+    /// The same, by a name that has to be looked up.
+    fn named(&self) -> String {
+        self.listed().replace("/ip4/127.0.0.1/", "/dns4/here.test/")
     }
 
     fn opened(&self) -> usize {
@@ -358,5 +368,58 @@ async fn connections_of_a_network_left_behind_hold_up_neither_the_same_content_n
         assert!(asked.elapsed() < SLOW * 8, "{:?}", asked.elapsed());
         assert_eq!(start.opened(), 2);
         assert_eq!(told.unwrap().len(), usize::from(next == content(1)));
+    }
+}
+
+/// Names are asked for only where the starting peers that need none are not reached, or know
+/// nobody, and at once by the walk after that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_name_is_looked_up_only_where_the_addresses_without_one_lead_nowhere() {
+    let shut = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = format!(
+        "/ip4/127.0.0.1/tcp/{}/p2p/{}",
+        shut.local_addr().unwrap().port(),
+        PeerId::random()
+    );
+    let mut near = server();
+    holds(&mut near, &content(1));
+    let near = behind_a_door(near, Duration::ZERO).await;
+    let mut far = server();
+    let provider = holds(&mut far, &content(2));
+    let far = behind_a_door(far, Duration::ZERO).await;
+    let within = |dht: &mut LightDhtClient| dht.head_start = SLOW;
+
+    // The near one is reached and knows somebody: nobody is asked for the far one's name.
+    let names = Arc::new(Records::default());
+    let mut dht = client_with(vec![near.listed(), far.named()], names.clone());
+    within(&mut dht);
+    assert_eq!(dht.providers(&content(1)).await.unwrap().len(), 1);
+    tokio::time::sleep(SLOW * 2).await;
+    assert_eq!((names.1.load(Ordering::Relaxed), far.opened()), (0, 0));
+
+    // It knows nobody for this: the far one is asked before that is an answer.
+    assert_eq!(
+        ids(&dht.providers(&content(2)).await.unwrap()),
+        [provider.as_str()]
+    );
+    assert_eq!(names.1.load(Ordering::Relaxed), 1);
+
+    // Those it knows have failed: others are met from more starting peers.
+    let soon = Instant::now() + SLOW * 4;
+    let routing = ProviderRoutingClient::from(dht);
+    let told = routing.network(&content(1), soon).await;
+    assert_eq!(
+        (told.providers.len(), names.1.load(Ordering::Relaxed)),
+        (1, 2)
+    );
+
+    // Nobody is reached without a lookup: that takes the head start once, and not again.
+    let mut dht = client_with(vec![silent, far.named()], names);
+    within(&mut dht);
+    for (least, most) in [(SLOW, SLOW * 4), (Duration::ZERO, SLOW)] {
+        let asked = Instant::now();
+        assert_eq!(dht.providers(&content(2)).await.unwrap().len(), 1);
+        let took = asked.elapsed();
+        assert!(took >= least && took < most, "{took:?}");
     }
 }

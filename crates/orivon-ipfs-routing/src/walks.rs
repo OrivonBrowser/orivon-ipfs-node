@@ -11,8 +11,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt as _;
+use libp2p::multiaddr::Protocol;
+use libp2p::swarm::dial_opts::PeerCondition;
 use libp2p::swarm::SwarmEvent;
-use libp2p::{identify, ping};
+use libp2p::{identify, ping, Multiaddr};
 use tokio::sync::{oneshot, watch};
 use tracing::Instrument as _;
 
@@ -36,44 +38,134 @@ pub(super) const SILENT: Duration = Duration::from_secs(10);
 
 pub(super) type Swarm = libp2p::Swarm<DhtBehaviour>;
 
+/// How long the starting peers dialled so far have to be reached before more is looked up: past
+/// the 5 s a dial has. Names asked for in a short outage fill the DNS-over-HTTPS connection, and
+/// the page's own lookup waits behind them for seconds once the network is back.
+pub(super) const HEAD_START: Duration = Duration::from_secs(6);
+
+/// What it takes to dial a starting peer at one of its addresses. A walk begins with those that
+/// need no lookup, and goes further when it reached nobody or found nobody: on a slow line each
+/// name asked at the start of a run is one more beside those a page is waiting for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(super) enum Takes {
+    NoLookup,
+    /// The host's.
+    Name,
+    /// A `/dnsaddr` name takes a DNS-over-HTTPS server.
+    Dnsaddr,
+}
+
+impl Takes {
+    pub(super) const ALL: [Self; 3] = [Self::NoLookup, Self::Name, Self::Dnsaddr];
+
+    pub(super) fn to_dial(addr: &Multiaddr) -> Self {
+        match addr.iter().next() {
+            Some(Protocol::Dnsaddr(_)) => Self::Dnsaddr,
+            Some(Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_)) => Self::Name,
+            _ => Self::NoLookup,
+        }
+    }
+}
+
 /// The swarm a walk asks with. Its connections may be those of a network the computer has since
 /// left, which the system does not notice for minutes: one nothing was heard on for
 /// [`LightDhtClient::silent`] is replaced.
 pub(super) struct Asking {
     pub(super) swarm: Swarm,
+    /// When something was heard last, or more addresses dialled.
     heard: tokio::time::Instant,
+    /// The starting peers' addresses that were dialled so far.
+    pub(super) dialled: Takes,
+    /// When more are, unless somebody is reached before.
+    further_at: Option<tokio::time::Instant>,
 }
 
 impl Asking {
-    pub(super) fn new(swarm: Swarm) -> Self {
-        Self {
-            swarm,
-            heard: tokio::time::Instant::now(),
-        }
+    /// Begins with the addresses a starting peer was reached at the last time.
+    pub(super) fn new(swarm: Swarm, dht: &LightDhtClient) -> Self {
+        let last = *last_reached(dht);
+        let first = last.or_else(|| dht.takes().next());
+        Self::begin(swarm, dht, first.unwrap_or(Takes::Dnsaddr))
     }
 
-    /// What happens next; nothing when the swarm was replaced, which has yet to be asked anything.
-    /// Dropped before it is done, it loses nothing.
+    fn begin(swarm: Swarm, dht: &LightDhtClient, dialled: Takes) -> Self {
+        let mut asking = Self {
+            swarm,
+            heard: tokio::time::Instant::now(),
+            dialled,
+            further_at: None,
+        };
+        asking.dial(dht);
+        asking
+    }
+
+    /// Dials the starting peers that are neither connected nor being dialled.
+    pub(super) fn dial(&mut self, dht: &LightDhtClient) {
+        let condition = PeerCondition::DisconnectedAndNotDialing;
+        dht.dial_starting_peers(&mut self.swarm, condition, |takes| takes <= self.dialled);
+        self.wait_before_going_further(dht);
+    }
+
+    fn wait_before_going_further(&mut self, dht: &LightDhtClient) {
+        let further = dht.takes().any(|takes| takes > self.dialled);
+        self.further_at = further.then(|| tokio::time::Instant::now() + dht.head_start);
+    }
+
+    /// Dials the starting peers at the addresses that take more than those dialled so far. False
+    /// when there are none.
+    pub(super) fn go_further(&mut self, dht: &LightDhtClient) -> bool {
+        let Some(more) = dht.takes().find(|takes| *takes > self.dialled) else {
+            return false;
+        };
+        tracing::info!(phase = "dht_starting_peers_looked_up", takes = ?more);
+        self.dialled = more;
+        self.heard = tokio::time::Instant::now();
+        // Beside a dial that has had no answer so far.
+        let condition = PeerCondition::Disconnected;
+        dht.dial_starting_peers(&mut self.swarm, condition, |takes| takes == more);
+        self.wait_before_going_further(dht);
+        true
+    }
+
+    /// What happens next; nothing when there are other peers to ask than before, and the question
+    /// has to be put again. Dropped before it is done, it loses nothing.
     pub(super) async fn next(
         &mut self,
         dht: &LightDhtClient,
     ) -> Result<Option<SwarmEvent<DhtBehaviourEvent>>> {
+        let silent_at = self.heard + dht.silent;
         tokio::select! {
             event = self.swarm.select_next_some() => {
                 if is_a_sign_of_life(&event) {
                     self.heard = tokio::time::Instant::now();
                 }
+                if let SwarmEvent::ConnectionEstablished { peer_id, endpoint, .. } = &event {
+                    self.further_at = None;
+                    if dht.starts_from(peer_id) {
+                        *last_reached(dht) = Some(Takes::to_dial(endpoint.get_remote_address()));
+                    }
+                }
                 Ok(Some(event))
             }
-            _ = tokio::time::sleep_until(self.heard + dht.silent) => {
+            _ = tokio::time::sleep_until(self.further_at.unwrap_or(silent_at)),
+                if self.further_at.is_some() =>
+            {
+                self.go_further(dht);
+                Ok(None)
+            }
+            _ = tokio::time::sleep_until(silent_at) => {
                 tracing::info!(phase = "dht_swarm_replaced");
-                let mut swarm = dht.new_swarm().await?;
-                dht.dial_starting_peers(&mut swarm);
-                *self = Self::new(swarm);
+                *self = Self::begin(dht.new_swarm().await?, dht, self.dialled);
                 Ok(None)
             }
         }
     }
+}
+
+fn last_reached(dht: &LightDhtClient) -> MutexGuard<'_, Option<Takes>> {
+    dht.last_reached
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn is_a_sign_of_life(event: &SwarmEvent<DhtBehaviourEvent>) -> bool {

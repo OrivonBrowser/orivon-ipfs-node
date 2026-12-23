@@ -24,7 +24,7 @@ use serde::Deserialize;
 use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use url::Url;
@@ -369,6 +369,9 @@ impl ProviderRoutingClient {
                 return answers.map(|providers| lab_drop_http_providers_for_cid(cid, providers));
             }
         };
+        let mut dht = dht.clone();
+        // The providers known so far have failed: a walk from more peers meets others.
+        dht.at_least = walks::Takes::Name;
         let within = until.saturating_duration_since(Instant::now());
         match tokio::time::timeout(within, dht.providers(cid)).await {
             Ok(Ok(providers)) => providers.into(),
@@ -1011,6 +1014,11 @@ pub struct LightDhtClient {
     query_timeout: Duration,
     /// How long a swarm nothing is heard on is kept.
     silent: Duration,
+    head_start: Duration,
+    /// The addresses a walk begins with, where it is not enough to reach one starting peer.
+    at_least: walks::Takes,
+    /// What it took to reach a starting peer the last time; shared by every clone.
+    last_reached: Arc<Mutex<Option<walks::Takes>>>,
     max_providers: usize,
     /// Shared by every clone.
     walks: walks::Walks,
@@ -1036,6 +1044,9 @@ impl LightDhtClient {
             names: None,
             query_timeout: DEFAULT_DHT_QUERY_TIMEOUT,
             silent: walks::SILENT,
+            head_start: walks::HEAD_START,
+            at_least: walks::Takes::NoLookup,
+            last_reached: Arc::default(),
             max_providers: DEFAULT_MAX_DHT_PROVIDERS,
             walks: walks::Walks::default(),
         };
@@ -1184,6 +1195,11 @@ impl LightDhtClient {
                             }
                         }
                         QueryResult::GetProviders(Ok(GetProvidersOk::FinishedWithNoAdditionalRecord { .. })) => {
+                            // Every starting peer is asked before nobody is said to have it.
+                            if provider_ids.is_empty() && asking.go_further(self) {
+                                query_id = asking.swarm.behaviour_mut().kad.get_providers(key.clone());
+                                continue;
+                            }
                             ended = "finished";
                             break;
                         }
@@ -1260,14 +1276,18 @@ impl LightDhtClient {
                         QueryResult::GetRecord(Ok(GetRecordOk::FoundRecord(record))) => {
                             records.push(record.record.value);
                         }
-                        QueryResult::GetRecord(Ok(GetRecordOk::FinishedWithNoAdditionalRecord { .. })) => {
+                        QueryResult::GetRecord(
+                            Ok(GetRecordOk::FinishedWithNoAdditionalRecord { .. })
+                            | Err(GetRecordError::NotFound { .. }),
+                        ) => {
+                            if records.is_empty() && asking.go_further(self) {
+                                query_id = asking.swarm.behaviour_mut().kad.get_record(key.clone());
+                                continue;
+                            }
                             break;
                         }
                         QueryResult::GetRecord(Err(GetRecordError::QuorumFailed { records: found_records, .. })) => {
                             records.extend(found_records.into_iter().map(|record| record.record.value));
-                            break;
-                        }
-                        QueryResult::GetRecord(Err(GetRecordError::NotFound { .. })) => {
                             break;
                         }
                         QueryResult::GetRecord(Err(err)) => {
@@ -1285,23 +1305,24 @@ impl LightDhtClient {
         Ok(records)
     }
 
-    /// A swarm with the starting peers dialled: that of a walk nobody waits for and that got no
+    /// A swarm with starting peers dialled: that of a walk nobody waits for and that got no
     /// further, with whatever it has connected by now, or a new one.
     async fn bootstrapped_swarm(&self) -> Result<walks::Asking> {
         if self.starting_peers.is_empty() {
             return Err(RoutingError::Dht("no valid DHT bootstrap peers".into()));
         }
         let mut asking = match self.walks.take_over().await {
-            Some(asking) => {
+            Some(mut asking) => {
                 tracing::info!(
                     phase = "dht_swarm_taken_over",
                     connected = asking.swarm.connected_peers().count()
                 );
+                asking.dial(self);
                 asking
             }
-            None => walks::Asking::new(self.new_swarm().await?),
+            None => walks::Asking::new(self.new_swarm().await?, self),
         };
-        self.dial_starting_peers(&mut asking.swarm);
+        while asking.dialled < self.at_least && asking.go_further(self) {}
         Ok(asking)
     }
 
@@ -1315,21 +1336,41 @@ impl LightDhtClient {
         }
     }
 
-    /// Dials those that are neither connected nor being dialled.
-    fn dial_starting_peers(&self, swarm: &mut walks::Swarm) {
+    /// Dials the starting peers that `condition` lets through at those of their addresses that
+    /// are `wanted`.
+    fn dial_starting_peers(
+        &self,
+        swarm: &mut walks::Swarm,
+        condition: PeerCondition,
+        wanted: impl Fn(walks::Takes) -> bool,
+    ) {
         for (peer, addrs) in &self.starting_peers {
-            for addr in addrs {
+            let wanted = |addr: &&Multiaddr| wanted(walks::Takes::to_dial(addr));
+            let addrs: Vec<_> = addrs.iter().filter(wanted).cloned().collect();
+            if addrs.is_empty() {
+                continue;
+            }
+            for addr in &addrs {
                 swarm.behaviour_mut().kad.add_address(peer, addr.clone());
                 swarm.add_peer_address(*peer, addr.clone());
             }
             let dial = DialOpts::peer_id(*peer)
-                .condition(PeerCondition::DisconnectedAndNotDialing)
-                .addresses(addrs.clone())
+                .condition(condition)
+                .addresses(addrs)
                 .build();
             if let Err(err) = swarm.dial(dial) {
                 tracing::debug!(peer = %peer, error = %err, "DHT bootstrap dial rejected");
             }
         }
+    }
+
+    /// What the starting peers' addresses take, the least first.
+    fn takes(&self) -> impl Iterator<Item = walks::Takes> + '_ {
+        let all = self.starting_peers.iter().flat_map(|(_, addrs)| addrs);
+        let all: HashSet<_> = all.map(walks::Takes::to_dial).collect();
+        walks::Takes::ALL
+            .into_iter()
+            .filter(move |takes| all.contains(takes))
     }
 
     fn starts_from(&self, peer: &PeerId) -> bool {

@@ -372,35 +372,6 @@ async fn a_starting_peers_addresses_are_used_when_its_name_is_silent_later() {
     );
 }
 
-/// Where a peer is reached at an address it published, nobody is asked for what it publishes now.
-#[tokio::test(start_paused = true)]
-async fn a_dnsaddr_name_is_asked_after_the_other_addresses_of_its_peer_had_a_start() {
-    let names = table(&[], &[("start.test", &[record("/ip4/192.0.2.1/tcp/1")])]);
-    let network = Network {
-        up: vec!["/ip4/192.0.2.1/"],
-        ..Network::default()
-    };
-    let dnsaddr: Multiaddr = format!("/dnsaddr/start.test{PEER}").parse().unwrap();
-    let opts = DialOpts {
-        role: Endpoint::Dialer,
-        port_use: PortUse::Reuse,
-    };
-    for (other, waited) in [(PEER, 3), (OTHER, 0)] {
-        let other = format!("/ip4/192.0.2.7/tcp/1{other}").parse().unwrap();
-        let resolver = Resolver::new(names.clone()).remembering([dnsaddr.clone(), other]);
-        let mut transport = Transport::new(network.clone(), resolver);
-        let begun = tokio::time::Instant::now();
-
-        transport
-            .dial(dnsaddr.clone(), opts)
-            .unwrap()
-            .await
-            .unwrap();
-
-        assert_eq!(begun.elapsed().as_secs(), waited);
-    }
-}
-
 #[tokio::test]
 async fn what_a_starting_peers_plain_name_gave_is_dialled_before_it_is_answered_again() {
     let asked = format!("/dns4/start.test/tcp/1{PEER}");

@@ -16,16 +16,9 @@ pub(super) const MAX_ADDRESSES_PER_NAME: usize = 16;
 #[derive(Debug, Clone)]
 pub struct Resolver {
     names: Arc<dyn Names>,
-    /// The addresses with a name that a swarm starts from. They are set once, so this cannot grow.
-    starting: Arc<Mutex<HashMap<Multiaddr, Starting>>>,
-}
-
-#[derive(Debug, Default)]
-struct Starting {
-    /// What it stood for the last time.
-    stood_for: Vec<Multiaddr>,
-    /// It is a `/dnsaddr` name, and its peer has another address.
-    spare: bool,
+    /// What each address a swarm starts from last stood for. Its keys are set once, so it cannot
+    /// grow.
+    remembered: Arc<Mutex<HashMap<Multiaddr, Vec<Multiaddr>>>>,
 }
 
 impl Default for Resolver {
@@ -38,7 +31,7 @@ impl Resolver {
     pub fn new(names: Arc<dyn Names>) -> Self {
         Self {
             names,
-            starting: Arc::default(),
+            remembered: Arc::default(),
         }
     }
 
@@ -46,41 +39,30 @@ impl Resolver {
     /// for: that is dialled at once the next time, beside a new lookup. Each is as a swarm dials
     /// it, the peer's id included.
     pub fn remembering(self, starting: impl IntoIterator<Item = Multiaddr>) -> Self {
-        let starting: Vec<_> = starting.into_iter().collect();
-        let known_otherwise = |peer| {
-            let mut others = starting.iter().filter(|addr| !is_dnsaddr(addr));
-            others.any(|addr| addr.iter().last() == peer)
-        };
-        let named = starting.iter().filter(|addr| name_at(addr).is_some());
-        self.starting().extend(named.map(|addr| {
-            let spare = is_dnsaddr(addr) && known_otherwise(addr.iter().last());
-            let stood_for = Vec::new();
-            (addr.clone(), Starting { stood_for, spare })
-        }));
+        let named = starting.into_iter().filter(|addr| name_at(addr).is_some());
+        self.memory().extend(named.map(|addr| (addr, Vec::new())));
         self
     }
 
-    /// Whether a swarm starts from `addr`, and if so whether it is spare.
-    pub(super) fn starts_from(&self, addr: &Multiaddr) -> Option<bool> {
-        self.starting().get(addr).map(|starting| starting.spare)
+    /// Whether `addr` is one of those a swarm starts from.
+    pub(super) fn starts_from(&self, addr: &Multiaddr) -> bool {
+        self.memory().contains_key(addr)
     }
 
-    fn starting(&self) -> std::sync::MutexGuard<'_, HashMap<Multiaddr, Starting>> {
-        self.starting
+    fn memory(&self) -> std::sync::MutexGuard<'_, HashMap<Multiaddr, Vec<Multiaddr>>> {
+        self.remembered
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub(super) fn recall(&self, asked: &Multiaddr) -> Vec<Multiaddr> {
-        let starting = self.starting();
-        let stood_for = starting.get(asked).map(|asked| asked.stood_for.clone());
-        stood_for.unwrap_or_default()
+        self.memory().get(asked).cloned().unwrap_or_default()
     }
 
     /// `found` is what a lookup of `asked` has given so far.
     pub(super) fn remember(&self, asked: &Multiaddr, found: &[Multiaddr]) {
-        if let Some(starting) = self.starting().get_mut(asked) {
-            starting.stood_for = found.iter().take(MAX_ADDRESSES_PER_NAME).cloned().collect();
+        if let Some(kept) = self.memory().get_mut(asked) {
+            *kept = found.iter().take(MAX_ADDRESSES_PER_NAME).cloned().collect();
         }
     }
 
@@ -123,10 +105,6 @@ pub(super) fn name_at(addr: &Multiaddr) -> Option<usize> {
             Protocol::Dns(_) | Protocol::Dns4(_) | Protocol::Dns6(_) | Protocol::Dnsaddr(_)
         )
     })
-}
-
-fn is_dnsaddr(addr: &Multiaddr) -> bool {
-    matches!(addr.iter().next(), Some(Protocol::Dnsaddr(_)))
 }
 
 /// Whether `addr` is plain TCP, or may turn out to be: the WebAssembly build has no transport for
