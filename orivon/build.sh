@@ -2,7 +2,7 @@
 # Builds orivon-ipfs-gateway for wasm32-wasip2 (release) and transpiles it for Orivon's WASI host.
 #
 # Every path comes from an environment variable. Required:
-#   RUSTUP_HOME     a rustup install whose `stable` toolchain has the wasm32-wasip2 std
+#   RUSTUP_HOME     a rustup install whose RUST_TOOLCHAIN has the wasm32-wasip2 std
 #   CARGO_HOME      cargo's home (registry cache)
 #   WASI_SDK_PATH   wasi-sdk 34 or later: the C compiler for the dependencies that carry C (SQLite)
 #   ORIVON_JCO_DIR  an npm prefix with @bytecodealliance/jco-transpile@0.15.0 installed
@@ -11,8 +11,9 @@
 #   CARGO_TARGET_DIR  default <repository>/target
 #   OUT_DIR           default <repository>/dist
 #   CARGO_JOBS        default 2
+#   RUST_TOOLCHAIN    default stable; the published build names its version (.github/workflows/orivon-wasm.yml)
 #
-# Versions this was built and checked with: rustc 1.98.1 (stable), wasi-sdk 34,
+# Versions this was built and checked with: rustc 1.99.1, wasi-sdk 34,
 # wasmtime 49, jco-transpile 0.15.0 (jco 1.35.0), node 22 or later.
 set -eu
 
@@ -28,7 +29,7 @@ OUT_DIR="${OUT_DIR:-$REPO/dist}"
 CARGO_JOBS="${CARGO_JOBS:-2}"
 
 export CARGO_TARGET_DIR
-export PATH="$RUSTUP_HOME/toolchains/stable-x86_64-unknown-linux-gnu/bin:$PATH"
+export PATH="$RUSTUP_HOME/toolchains/${RUST_TOOLCHAIN:-stable}-x86_64-unknown-linux-gnu/bin:$PATH"
 export CC_wasm32_wasip2="$WASI_SDK_PATH/bin/clang"
 export AR_wasm32_wasip2="$WASI_SDK_PATH/bin/llvm-ar"
 # The published files must not carry the builder's directories: every local path is mapped to a
@@ -49,5 +50,12 @@ cp "$REPO/LICENSE-APACHE" "$OUT_DIR/LICENSE-APACHE"
 
 # Transpile exactly as the host's own transpile command does; see transpile.mjs.
 node "$HERE/transpile.mjs" "$OUT_DIR/ipfs-node.wasm" "$OUT_DIR/ipfs-node.p2" ipfs-node
+
+# The host gives a component a fixed set of WASI functions, and one that asks for another does not start at all. A newer
+# Rust standard library asks for more (1.100 added wasi:cli/exit exit-with-code), so what the build asks for is compared.
+grep -oE "^const \\{.*\\} = imports\\['[^']+'\\]" "$OUT_DIR/ipfs-node.p2/ipfs-node.js" | LC_ALL=C sort | diff "$HERE/host-imports.txt" - || {
+  echo "build.sh: the node asks its host for something else than orivon/host-imports.txt lists (above). Orivon must provide it before such a build is published." >&2
+  exit 1
+}
 
 echo "build.sh: $OUT_DIR/ipfs-node.wasm and $OUT_DIR/ipfs-node.p2/ written"
