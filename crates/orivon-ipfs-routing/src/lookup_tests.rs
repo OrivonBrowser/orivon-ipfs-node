@@ -187,3 +187,24 @@ fn a_build_without_websocket_lacks_only_what_needs_one() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_server_named_beside_peers_it_cannot_dial_is_used_at_once() {
+    let (first, _first) = serve(
+        "{\"Providers\":[{\"Schema\":\"peer\",\"ID\":\"a\",\"Addrs\":[\"/dns4/a.example/tcp/443/wss\"]},{\"Schema\":\"peer\",\"ID\":\"b\",\"Addrs\":[\"/dns4/b.example/tcp/443/https\"]}]}",
+        1,
+        Duration::ZERO,
+    )
+    .await;
+    let (silent, _silent) = serve("", 0, Duration::ZERO).await;
+    let started = Instant::now();
+
+    let providers = DelegatedRoutingClient::with_endpoints(vec![first, silent])
+        .with_transports(Transports::TCP_ONLY)
+        .providers(&wanted())
+        .await
+        .unwrap();
+
+    assert!(names_a_server(&providers), "{providers:?}");
+    assert!(started.elapsed() < Duration::from_millis(500));
+}

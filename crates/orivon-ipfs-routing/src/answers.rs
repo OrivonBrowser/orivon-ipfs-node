@@ -184,9 +184,9 @@ impl Gathering {
         Ok(())
     }
 
-    /// Waits for two peers this build can dial, or for one provider it can use
-    /// and a short while for a second, or else for every answer. Safe to drop:
-    /// what was heard stays.
+    /// Waits for two peers, one of them an HTTP server or both ones this build
+    /// can dial; or for one provider it can use and a short while for more; or
+    /// else for every answer. Safe to drop: what was heard stays.
     pub(super) async fn enough(&mut self) -> Result<()> {
         loop {
             let answer = match self.merge_by {
@@ -206,7 +206,10 @@ impl Gathering {
                 .filter(|provider| transports.usable(provider))
                 .cloned()
                 .collect();
-            if bitswap_provider_diversity(&usable) >= MIN_DELEGATED_BITSWAP_PROVIDER_DIVERSITY {
+            // A server needs no dialling: with one, what else is named is enough.
+            let server = usable.iter().any(|provider| !provider.http_urls.is_empty());
+            let peers = if server { &self.merged } else { &usable };
+            if bitswap_provider_diversity(peers) >= MIN_DELEGATED_BITSWAP_PROVIDER_DIVERSITY {
                 return Ok(());
             }
             if !usable.is_empty() && self.merge_by.is_none() {
