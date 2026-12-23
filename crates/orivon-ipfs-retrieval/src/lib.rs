@@ -9998,11 +9998,13 @@ fn limited_interleaved_bitswap_dials_with_limit(
     // Each IP family has its own `limit`: a dial to a family with no route fails at once, and
     // must not take the place of an address that can be reached.
     let mut family_counts = [0usize; 2];
-    interleaved_bitswap_dials(peers).into_iter().partition(|dial| {
-        let count = &mut family_counts[usize::from(bitswap_addr_is_ipv6(&dial.addr))];
-        *count += 1;
-        *count <= limit
-    })
+    interleaved_bitswap_dials(peers)
+        .into_iter()
+        .partition(|dial| {
+            let count = &mut family_counts[usize::from(bitswap_addr_is_ipv6(&dial.addr))];
+            *count += 1;
+            *count <= limit
+        })
 }
 
 fn format_bitswap_dial_addrs(dials: &[BitswapDialAddress]) -> String {
@@ -13024,10 +13026,7 @@ mod bitswap_tests {
                 .iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>(),
-            [
-                "/ip4/164.92.225.198/tcp/4001",
-                "/ip6/2001:db8::1/tcp/4001"
-            ]
+            ["/ip4/164.92.225.198/tcp/4001", "/ip6/2001:db8::1/tcp/4001"]
         );
     }
 
