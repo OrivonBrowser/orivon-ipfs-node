@@ -593,7 +593,7 @@ async fn hosts_named_later_are_asked_beside_first_hosts_that_stay_silent() {
 
     assert_eq!(block.data(), FIRST);
     assert!(
-        started.elapsed() < Duration::from_secs(8),
+        started.elapsed() < Duration::from_secs(15),
         "{:?}",
         started.elapsed()
     );

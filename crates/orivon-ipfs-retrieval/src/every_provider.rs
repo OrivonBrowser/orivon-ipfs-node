@@ -7,10 +7,6 @@ use orivon_ipfs_routing::{merge_provider_lists, Answers, RoutingError};
 
 use super::*;
 
-/// How long the providers first named may be silent before the ones named
-/// later are asked beside them.
-const LATER_PROVIDERS_AFTER: Duration = Duration::from_secs(3);
-
 /// `providers` with those the directories of this ask have named since.
 pub(super) fn with_later_providers(providers: &[Provider]) -> Vec<Provider> {
     let later = NETWORK_ASK
@@ -105,7 +101,9 @@ impl HttpRetriever {
             return first.await;
         };
         let beside = async {
-            tokio::time::sleep(LATER_PROVIDERS_AFTER).await;
+            // As long as a shared fetch is waited for before being made again: a
+            // server that is only slow is not doubled.
+            tokio::time::sleep(BLOCK_FETCH_COALESCE_HEDGE_AFTER).await;
             let new = loop {
                 let new = untried(&later.borrow_and_update(), providers);
                 if !new.is_empty() && !self.receiving.contains(cid) {
