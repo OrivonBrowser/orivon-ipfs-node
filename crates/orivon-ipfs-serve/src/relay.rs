@@ -56,8 +56,12 @@ fn backoff(failures: u32) -> Duration {
 
 /// What the node knows about one relay.
 struct Relay {
+    peer: PeerId,
     /// `<address>/p2p/<relay id>/p2p-circuit`
     listen: Multiaddr,
+    /// Found at run time by the hop protocol it advertises, not named by the person: asked once,
+    /// and dropped when the reservation fails or ends, the pool deciding when to ask again.
+    discovered: bool,
     listener: Option<ListenerId>,
     /// The circuit addresses the relay accepted a reservation for.
     held: BTreeSet<Multiaddr>,
@@ -67,9 +71,11 @@ struct Relay {
 }
 
 impl Relay {
-    fn new(listen: Multiaddr, now: Instant) -> Self {
+    fn new(peer: PeerId, listen: Multiaddr, discovered: bool, now: Instant) -> Self {
         Self {
+            peer,
             listen,
+            discovered,
             listener: None,
             held: BTreeSet::new(),
             held_since: None,
@@ -119,9 +125,62 @@ impl Relays {
         Self {
             entries: targets
                 .into_iter()
-                .map(|(_, listen)| Relay::new(listen, now))
+                .map(|(peer, listen)| Relay::new(peer, listen, false, now))
                 .collect(),
         }
+    }
+
+    /// Adds a relay found at run time, `<address>/p2p/<relay id>/p2p-circuit`, to be asked at the
+    /// next [`Relays::listen`].
+    pub(crate) fn add_discovered(&mut self, peer: PeerId, listen: Multiaddr, now: Instant) {
+        if !self.entries.iter().any(|relay| relay.peer == peer) {
+            self.entries.push(Relay::new(peer, listen, true, now));
+        }
+    }
+
+    /// Relays holding a reservation.
+    pub(crate) fn held_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|relay| !relay.held.is_empty())
+            .count()
+    }
+
+    /// The relay found at run time that a confirmed circuit address belongs to.
+    pub(crate) fn discovered_peer(&self, confirmed: &Multiaddr) -> Option<PeerId> {
+        self.entries
+            .iter()
+            .find(|relay| relay.discovered && relay.names(confirmed))
+            .map(|relay| relay.peer)
+    }
+
+    /// Stops asking a relay found at run time. True when it was dropped here; else its listener
+    /// closes on its own account and [`Relays::closed`] hears of it.
+    pub(crate) fn cancel_discovered(&mut self, swarm: &mut Swarm<Behaviour>, peer: &PeerId) -> bool {
+        let Some(index) = self
+            .entries
+            .iter()
+            .position(|relay| relay.discovered && relay.peer == *peer)
+        else {
+            return true;
+        };
+        match self.entries[index].listener {
+            Some(listener) => {
+                swarm.remove_listener(listener);
+                false
+            }
+            None => {
+                self.entries.remove(index);
+                true
+            }
+        }
+    }
+
+    /// True when `peer` is a relay the person named.
+    pub(crate) fn names_peer(&self, peer: &PeerId) -> bool {
+        self.entries
+            .iter()
+            .any(|relay| !relay.discovered && relay.peer == *peer)
     }
 
     /// True while at least one relay holds a reservation.
@@ -145,21 +204,33 @@ impl Relays {
             .any(|relay| relay.listener == Some(listener))
     }
 
-    /// Starts listening on every relay that has no listener and whose backoff has passed.
-    pub(crate) fn listen(&mut self, swarm: &mut Swarm<Behaviour>, now: Instant) {
-        for relay in self.entries.iter_mut().filter(|relay| relay.due(now)) {
+    /// Starts listening on every relay that has no listener and whose backoff has passed. A relay
+    /// found at run time that cannot be listened on is dropped and returned.
+    pub(crate) fn listen(&mut self, swarm: &mut Swarm<Behaviour>, now: Instant) -> Vec<PeerId> {
+        let mut failed = Vec::new();
+        self.entries.retain_mut(|relay| {
+            if !relay.due(now) {
+                return true;
+            }
             match swarm.listen_on(relay.listen.clone()) {
                 Ok(listener) => {
                     tracing::debug!(address = %relay.listen, "asking a relay for a reservation");
                     relay.listener = Some(listener);
                     relay.retry_at = None;
+                    true
                 }
                 Err(err) => {
                     tracing::warn!(address = %relay.listen, %err, "cannot listen through the relay");
+                    if relay.discovered {
+                        failed.push(relay.peer);
+                        return false;
+                    }
                     relay.failed(now);
+                    true
                 }
             }
-        }
+        });
+        failed
     }
 
     /// The client confirmed a circuit address: the relay accepted the reservation. False when the
@@ -182,32 +253,37 @@ impl Relays {
     }
 
     /// A relay's listener closed (the reservation failed, or the connection dropped). The
-    /// addresses it held are no longer ours to give out. False when the listener is none of ours.
+    /// addresses it held are no longer ours to give out. `None` when the listener is none of ours;
+    /// else `Some` with the relay's id when it was found at run time, in which case it is dropped
+    /// and not asked again by this list.
     pub(crate) fn closed(
         &mut self,
         swarm: &mut Swarm<Behaviour>,
         listener: ListenerId,
         reason: &Result<(), std::io::Error>,
         now: Instant,
-    ) -> bool {
-        let Some(relay) = self
+    ) -> Option<Option<PeerId>> {
+        let index = self
             .entries
-            .iter_mut()
-            .find(|relay| relay.listener == Some(listener))
-        else {
-            return false;
-        };
+            .iter()
+            .position(|relay| relay.listener == Some(listener))?;
+        let relay = &mut self.entries[index];
         for address in std::mem::take(&mut relay.held) {
             swarm.remove_external_address(&address);
         }
-        relay.closed(now);
         match reason {
             Ok(()) => tracing::info!(address = %relay.listen, "relay connection lost"),
             Err(err) => {
                 tracing::warn!(address = %relay.listen, %err, "relay reservation failed");
             }
         }
-        true
+        if relay.discovered {
+            let peer = relay.peer;
+            self.entries.remove(index);
+            return Some(Some(peer));
+        }
+        relay.closed(now);
+        Some(None)
     }
 }
 
@@ -273,7 +349,7 @@ mod tests {
         let (_, listen) =
             parse_relay_addr(&format!("/ip4/93.184.216.34/tcp/4001/p2p/{RELAY}"), false).unwrap();
         let confirmed = listen.clone().with(Protocol::P2p(PeerId::random()));
-        (Relay::new(listen, Instant::now()), confirmed)
+        (Relay::new(PeerId::random(), listen, false, Instant::now()), confirmed)
     }
 
     #[test]

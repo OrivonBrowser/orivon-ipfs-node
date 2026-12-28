@@ -10,10 +10,18 @@
 //! next piece is asked for, beside it. The rest is fetched in pieces when that
 //! one arrives and the first connection is still silent.
 //!
+//! The plain request goes through the kept connections of `wasi_http`. A piece
+//! never does: its connection is opened for it and closed after it, since what
+//! a connection still carries on such a line is unknown once it was used. For
+//! the same reason a silent connection that was used before says less than a
+//! new one: it may have died, and then the server is not read in pieces the
+//! next time.
+//!
 //! Only for a body the caller checks itself (a block against its CID): pieces
 //! of two different answers would otherwise pass as one.
 
 use std::collections::{HashMap, VecDeque};
+use std::net::SocketAddr;
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -23,9 +31,12 @@ use futures::stream::{FuturesUnordered, StreamExt};
 use http_body_util::BodyExt;
 use hyper::header::{ACCEPT_RANGES, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE};
 use hyper::HeaderMap;
+use tokio::sync::{OnceCell, Semaphore};
 use tokio::time::{timeout, Instant};
 
-use crate::wasi_http::{Server, WasiHttpError, WasiHttpResponse};
+use crate::wasi_http::{
+    receive, Arriving, GetOptions, ProgressMark, Target, WasiHttpError, WasiHttpResponse,
+};
 
 /// The piece asked for when nothing of a body has come in to judge by: with
 /// a TLS handshake and headers before it, inside 16 kB.
@@ -35,6 +46,14 @@ const LARGEST_PIECE: usize = 256 * 1024;
 
 /// Pieces of one body under way at once.
 const AT_ONCE: usize = 8;
+
+/// Pieces of every body under way at once, each with a connection of its own: the host the node
+/// runs under allows it a fixed number of sockets.
+static PIECES: Semaphore = Semaphore::const_new(64);
+
+/// The most a connection used for earlier answers may have carried for its silence to be read as a
+/// line that cuts: the ones known stop below 20 kB.
+const CUT_BELOW: usize = 64 * 1024;
 
 /// How long a server is asked for pieces from the start, once one had to be.
 const REMEMBERED_FOR: Duration = Duration::from_secs(10 * 60);
@@ -52,7 +71,8 @@ pub(crate) struct Limits {
 }
 
 impl Limits {
-    fn new(silence: Duration, max_body_bytes: usize) -> Self {
+    fn new(options: &GetOptions, max_body_bytes: usize) -> Self {
+        let silence = options.max_silence.unwrap_or(options.timeout);
         Self {
             silence,
             cut_after: Duration::from_secs(3).min(silence),
@@ -63,32 +83,41 @@ impl Limits {
 }
 
 /// One GET of `url`, `http://` accepted too, whose body may be fetched in
-/// pieces: see the module's own words. `silence` limits the status and then
-/// each gap in the body; a caller that wants a limit on the whole puts one
-/// around this. `on_head` sees the status once it is in, a piece's as 200.
+/// pieces: see the module's own words. It runs as `options` say, as
+/// `wasi_http::get_allow_plaintext_with` does: `max_silence` limits the status
+/// and then each gap in the body, `timeout` the whole, and `progress` moves
+/// with the pieces too. `on_head` sees the status once it is in, a piece's as 200.
 pub async fn get_past_cuts(
     url: &str,
     headers: &[(&str, &str)],
-    silence: Duration,
     max_body_bytes: usize,
+    options: GetOptions,
     on_head: impl FnOnce(u16),
 ) -> Result<WasiHttpResponse, WasiHttpError> {
-    get_within(url, headers, Limits::new(silence, max_body_bytes), on_head).await
+    let limits = Limits::new(&options, max_body_bytes);
+    timeout(
+        options.timeout,
+        get_within(url, headers, limits, &options, on_head),
+    )
+    .await
+    .unwrap_or(Err(WasiHttpError::TooSlow))
 }
 
 pub(crate) async fn get_within(
     url: &str,
     headers: &[(&str, &str)],
     limits: Limits,
+    options: &GetOptions,
     on_head: impl FnOnce(u16),
 ) -> Result<WasiHttpResponse, WasiHttpError> {
-    let server = timeout(limits.silence, Server::of(url, true))
-        .await
-        .map_err(|_| WasiHttpError::Timeout)??;
+    let server = Target::parse(url, true)?;
     let ask = Ask {
         server: &server,
+        addresses: OnceCell::new(),
         headers,
         limits,
+        on_new_connection: options.on_new_connection,
+        progress: options.progress.as_ref(),
     };
     if let Some(piece) = remembered(server.authority()) {
         match ask.piece(0..piece).await? {
@@ -107,22 +136,19 @@ pub(crate) async fn get_within(
     ask.whole(Some(on_head)).await
 }
 
-/// What a connection has brought in so far.
-struct Arrived {
-    head: Option<(u16, HeaderMap)>,
-    body: Vec<u8>,
-    at: Instant,
-}
-
 struct Ask<'a> {
-    server: &'a Server,
+    server: &'a Target,
+    /// The server's addresses, looked up once for every piece.
+    addresses: OnceCell<Vec<SocketAddr>>,
     headers: &'a [(&'a str, &'a str)],
     limits: Limits,
+    on_new_connection: bool,
+    progress: Option<&'a ProgressMark>,
 }
 
-/// The piece asked for beside a silent connection: since when that is silent,
-/// how long the piece is, and the ask itself.
-type Beside<'a> = (Instant, usize, BoxFuture<'a, Result<Piece, WasiHttpError>>);
+/// The piece asked for beside a silent connection: when that last moved, how
+/// long the piece is, and the ask itself.
+type Beside<'a> = (Duration, usize, BoxFuture<'a, Result<Piece, WasiHttpError>>);
 
 /// Part of a body, from `start`.
 struct Part {
@@ -146,20 +172,27 @@ impl Ask<'_> {
         &self,
         mut on_head: Option<impl FnOnce(u16)>,
     ) -> Result<WasiHttpResponse, WasiHttpError> {
-        let arrived = Mutex::new(Arrived {
-            head: None,
-            body: Vec::new(),
-            at: Instant::now(),
-        });
-        let (head_tx, mut head_rx) = tokio::sync::oneshot::channel();
-        let first = self.read_into(&arrived, head_tx);
-        tokio::pin!(first);
+        let arriving = Arriving::new(self.progress.cloned());
+        let mut head_rx = arriving.head_signal();
+        // The limit on the whole is around all of this.
+        let options = GetOptions {
+            max_silence: Some(self.limits.silence),
+            on_new_connection: self.on_new_connection,
+            ..GetOptions::new(Duration::MAX)
+        };
+        let first = receive(
+            self.server,
+            self.headers,
+            self.limits.max_body_bytes,
+            &options,
+            &arriving,
+        );
+        let mut first = Box::pin(first);
         let mut head_awaited = true;
         let mut beside: Option<Beside<'_>> = None;
         // One piece is asked for at each silence; a server that gave none is not asked again.
         let mut may_ask = true;
         loop {
-            let silent_since = lock(&arrived).at;
             tokio::select! {
                 biased;
                 status = &mut head_rx, if head_awaited => {
@@ -172,35 +205,27 @@ impl Ask<'_> {
                 }
                 ended = &mut first => {
                     ended?;
-                    let (head, body) = {
-                        let mut arrived = lock(&arrived);
-                        (arrived.head.take(), std::mem::take(&mut arrived.body))
-                    };
-                    let (status, headers) = head.ok_or(WasiHttpError::Timeout)?;
+                    drop(first);
+                    let response = arriving.into_response()?;
                     if let Some(heard) = on_head.take() {
-                        heard(status);
+                        heard(response.status);
                     }
-                    return Ok(WasiHttpResponse { status, headers, body });
+                    return Ok(response);
                 }
-                _ = tokio::time::sleep_until(silent_since + self.limits.cut_after), if may_ask && beside.is_none() => {
-                    let (at, from) = {
-                        let arrived = lock(&arrived);
-                        (arrived.at, resumable(&arrived))
-                    };
-                    if at != silent_since {
-                        continue;
-                    }
-                    match from {
+                _ = arriving.silence(self.limits.cut_after), if may_ask && beside.is_none() => {
+                    match arriving.so_far(resumable) {
                         Some(from) => {
-                            let piece = piece_after(from);
-                            beside = Some((at, piece, Box::pin(self.piece(from..from + piece))));
+                            // What the connection carried before counts: a new one carries as much.
+                            let piece = piece_after(arriving.carried());
+                            let ask = self.piece(from..from + piece);
+                            beside = Some((arriving.last_moved(), piece, Box::pin(ask)));
                         }
                         None => may_ask = false,
                     }
                 }
                 got = async { beside.as_mut().expect("guarded").2.as_mut().await }, if beside.is_some() => {
-                    let (asked_at, piece, _) = beside.take().expect("guarded");
-                    if lock(&arrived).at != asked_at {
+                    let (silent_since, piece, _) = beside.take().expect("guarded");
+                    if arriving.last_moved() != silent_since {
                         // The first connection moved again: it is slow, not cut.
                         continue;
                     }
@@ -212,47 +237,32 @@ impl Ask<'_> {
                             continue;
                         }
                     };
-                    let begun = std::mem::take(&mut lock(&arrived).body);
-                    remember(self.server.authority(), piece, begun.len());
+                    // A server that was slow to begin answers both at once: that is no cut, and the
+                    // plain answer may be a moment behind.
+                    if let Ok(ended) = timeout(self.limits.cut_after / 6, &mut first).await {
+                        ended?;
+                        drop(first);
+                        let response = arriving.into_response()?;
+                        if let Some(heard) = on_head.take() {
+                            heard(response.status);
+                        }
+                        return Ok(response);
+                    }
+                    if arriving.last_moved() != silent_since {
+                        continue;
+                    }
+                    let carried = arriving.carried();
+                    let begun = arriving.take_body();
+                    drop(first);
+                    self.server.drop_kept_connections();
+                    if is_a_cut(begun.len(), carried) {
+                        remember(self.server.authority(), piece, begun.len());
+                    }
                     if let Some(heard) = on_head.take() {
                         heard(200);
                     }
                     return self.rest(begun, part, piece).await;
                 }
-            }
-        }
-    }
-
-    /// Reads one connection to its end into `arrived`.
-    async fn read_into(
-        &self,
-        arrived: &Mutex<Arrived>,
-        on_head: tokio::sync::oneshot::Sender<u16>,
-    ) -> Result<(), WasiHttpError> {
-        let response = timeout(self.limits.silence, self.server.send(self.headers))
-            .await
-            .map_err(|_| WasiHttpError::Timeout)??;
-        let status = response.status().as_u16();
-        {
-            let mut arrived = lock(arrived);
-            arrived.head = Some((status, response.headers().clone()));
-            arrived.at = Instant::now();
-        }
-        let _ = on_head.send(status);
-        let mut body = response.into_body();
-        loop {
-            let next = timeout(self.limits.silence, body.frame())
-                .await
-                .map_err(|_| WasiHttpError::Timeout)?;
-            let Some(frame) = next else { return Ok(()) };
-            let frame = frame.map_err(|err| WasiHttpError::Http(err.to_string()))?;
-            if let Some(chunk) = frame.data_ref() {
-                let mut arrived = lock(arrived);
-                if arrived.body.len().saturating_add(chunk.len()) > self.limits.max_body_bytes {
-                    return Err(WasiHttpError::TooLarge(self.limits.max_body_bytes));
-                }
-                arrived.body.extend_from_slice(chunk);
-                arrived.at = Instant::now();
             }
         }
     }
@@ -263,9 +273,24 @@ impl Ask<'_> {
         let wanted = format!("bytes={}-{}", range.start, range.end - 1);
         let mut headers = self.headers.to_vec();
         headers.push(("range", &wanted));
-        let response = timeout(self.limits.piece_silence, self.server.send(&headers))
+        let _place = PIECES
+            .acquire()
             .await
-            .map_err(|_| WasiHttpError::Timeout)??;
+            .map_err(|err| WasiHttpError::Http(err.to_string()))?;
+        let addresses = timeout(
+            self.limits.silence,
+            self.addresses.get_or_try_init(|| self.server.addresses()),
+        )
+        .await
+        .map_err(|_| WasiHttpError::Timeout)??;
+        let apart = timeout(
+            self.limits.piece_silence,
+            self.server.send_apart(addresses, &headers),
+        )
+        .await
+        .map_err(|_| WasiHttpError::Timeout)??;
+        self.moved();
+        let mut response = apart.response;
         let status = response.status().as_u16();
         let headers = response.headers().clone();
         if status != 206 {
@@ -289,7 +314,7 @@ impl Ask<'_> {
             return Err(WasiHttpError::TooLarge(self.limits.max_body_bytes));
         }
         let length = range.len().min(total - start);
-        let mut body = response.into_body();
+        let body = response.body_mut();
         let mut bytes = Vec::new();
         while bytes.len() < length {
             let Ok(Some(Ok(frame))) = timeout(self.limits.cut_after, body.frame()).await else {
@@ -297,6 +322,7 @@ impl Ask<'_> {
             };
             if let Some(chunk) = frame.data_ref() {
                 bytes.extend_from_slice(chunk);
+                self.moved();
             }
         }
         if bytes.is_empty() {
@@ -309,6 +335,13 @@ impl Ask<'_> {
             bytes,
             total,
         }))
+    }
+
+    /// A piece's status or bytes came in: the caller's request moves.
+    fn moved(&self) {
+        if let Some(progress) = self.progress {
+            progress.touch();
+        }
     }
 
     /// The whole body, from what the first connection brought and the first
@@ -379,9 +412,9 @@ impl Ask<'_> {
 }
 
 /// Where the next piece starts, unless the answer is one pieces cannot continue.
-fn resumable(arrived: &Arrived) -> Option<usize> {
-    let from = arrived.body.len();
-    let Some((status, headers)) = &arrived.head else {
+fn resumable(head: Option<&(u16, HeaderMap)>, body: &[u8]) -> Option<usize> {
+    let from = body.len();
+    let Some((status, headers)) = head else {
         return Some(from);
     };
     let text = |name| headers.get(name).and_then(|value| value.to_str().ok());
@@ -393,13 +426,21 @@ fn resumable(arrived: &Arrived) -> Option<usize> {
     (!refused).then_some(from)
 }
 
-/// The piece to ask for where a connection went silent after `arrived` bytes of
-/// a body: a little less than it carried.
-fn piece_after(arrived: usize) -> usize {
-    match arrived {
+/// The piece to ask for where a connection went silent after it carried `carried`
+/// bytes of bodies: a little less.
+fn piece_after(carried: usize) -> usize {
+    match carried {
         0 => FIRST_PIECE,
-        arrived => (arrived / 4 * 3).clamp(SMALLEST_PIECE, LARGEST_PIECE),
+        carried => (carried / 4 * 3).clamp(SMALLEST_PIECE, LARGEST_PIECE),
     }
+}
+
+/// Whether a connection that went silent `arrived` bytes into an answer, `carried` in all, while a
+/// new one was answered, says that this network cuts connections. One used only for this answer
+/// does. One used before may as well have died, unless it brought part of this answer and stopped
+/// where such networks stop.
+fn is_a_cut(arrived: usize, carried: usize) -> bool {
+    carried == arrived || (arrived > 0 && carried <= CUT_BELOW)
 }
 
 /// `bytes <start>-<end>/<total>`.

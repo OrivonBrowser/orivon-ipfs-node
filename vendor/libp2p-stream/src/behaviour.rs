@@ -5,7 +5,7 @@ use std::{
 };
 
 use futures::{channel::mpsc, StreamExt};
-use libp2p_core::{transport::PortUse, Endpoint, Multiaddr};
+use libp2p_core::{multiaddr::Protocol, transport::PortUse, Endpoint, Multiaddr};
 use libp2p_identity::PeerId;
 use libp2p_swarm::{
     self as swarm, dial_opts::DialOpts, ConnectionDenied, ConnectionId, FromSwarm,
@@ -46,6 +46,11 @@ impl Behaviour {
     }
 }
 
+/// True for an address that runs through a circuit relay.
+fn is_relayed(addr: &Multiaddr) -> bool {
+    addr.iter().any(|part| part == Protocol::P2pCircuit)
+}
+
 /// The protocol is already registered.
 #[derive(Debug)]
 pub struct AlreadyRegistered;
@@ -66,29 +71,33 @@ impl NetworkBehaviour for Behaviour {
         &mut self,
         connection_id: ConnectionId,
         peer: PeerId,
-        _: &Multiaddr,
+        local_addr: &Multiaddr,
         _: &Multiaddr,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(Handler::new(
-            peer,
-            self.shared.clone(),
-            Shared::lock(&self.shared).receiver(peer, connection_id),
-        ))
+        let mut shared = Shared::lock(&self.shared);
+        if is_relayed(local_addr) {
+            shared.mark_relayed(connection_id);
+        }
+        let receiver = shared.receiver(peer, connection_id);
+        drop(shared);
+        Ok(Handler::new(peer, self.shared.clone(), receiver))
     }
 
     fn handle_established_outbound_connection(
         &mut self,
         connection_id: ConnectionId,
         peer: PeerId,
-        _: &Multiaddr,
+        addr: &Multiaddr,
         _: Endpoint,
         _: PortUse,
     ) -> Result<THandler<Self>, ConnectionDenied> {
-        Ok(Handler::new(
-            peer,
-            self.shared.clone(),
-            Shared::lock(&self.shared).receiver(peer, connection_id),
-        ))
+        let mut shared = Shared::lock(&self.shared);
+        if is_relayed(addr) {
+            shared.mark_relayed(connection_id);
+        }
+        let receiver = shared.receiver(peer, connection_id);
+        drop(shared);
+        Ok(Handler::new(peer, self.shared.clone(), receiver))
     }
 
     fn on_swarm_event(&mut self, event: FromSwarm) {

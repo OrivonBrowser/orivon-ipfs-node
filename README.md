@@ -17,13 +17,16 @@ native program.
 
 | Path | Purpose |
 |---|---|
-| `GET /health` | Liveness. With a listener it also sends the header `x-orivon-node-features`. |
+| `GET /health` | Liveness. It also sends the header `x-orivon-node-features` when the node has features to name, such as `add,pin,car` with `--keep`. |
 | `GET /ipfs/<cid>?format=raw` | One verified block. |
 | `GET /ipns/<key>?format=ipns-record` | A signed IPNS record, checked before it is returned. |
+| `POST /orivon/add`, `POST /orivon/import`, `POST`/`DELETE /orivon/pin/<cid>`, `GET /orivon/pins` | Add, import and pin content in the node's store, for one caller's partition (only with `--keep`). |
 | `GET /id` | The node's peer ID (serve mode). |
 | `POST /blocks`, `POST /dial` | Give the node blocks as a CAR file; connect it to a peer (serve mode). |
-| `POST /provide`, `DELETE /provide/<cid>` | Announce, or stop announcing, a held block on the DHT, with the folders and files below it. |
-| `GET /status` | Peer ID, listen and external addresses, relay reservations, reachability, provided CIDs. |
+| `POST /provide`, `DELETE /provide/<cid>` | Announce, or stop announcing, a held block on the DHT, with the folders and files below it (serve mode). |
+| `GET /status` | Peer ID, listen and external addresses, relay reservations, reachability, provided CIDs (serve mode). |
+
+A node started with `--publish` has none of the serve-mode paths: it reports what it announces and whether it can be reached through `GET /orivon/provided`, and where it can be dialled through `GET /orivon/addresses`.
 
 `orivon/README.md` describes every request, flag and limit.
 

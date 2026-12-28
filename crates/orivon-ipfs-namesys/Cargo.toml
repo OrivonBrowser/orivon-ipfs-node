@@ -19,12 +19,13 @@ thiserror.workspace = true
 time.workspace = true
 tracing.workspace = true
 
-# A hand-rolled HTTP/1.1 client (src/wasi_http.rs) built from the same
+# An HTTP client with kept connections (src/wasi_http/): HTTP/2 chosen by
+# ALPN with HTTP/1.1 keep-alive as the fallback, built from the same
 # hyper/rustls/webpki-roots crates reqwest's own rustls-tls feature already
 # resolves into this workspace's Cargo.lock on native targets -- no new crate
 # versions. It is the only HTTP client on wasi and is built on every target so
 # its tests run natively.
-hyper = { version = "1", default-features = false, features = ["client", "http1"] }
+hyper = { version = "1", default-features = false, features = ["client", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http-body-util = "0.1"
 tokio-rustls = "0.26"
@@ -43,7 +44,7 @@ bytes.workspace = true
 # `target_os` check), so it would otherwise silently pick the browser
 # fetch()/web-sys client on wasm32-wasip2 too -- neither Send nor able to call
 # a real window.fetch under wasmtime. wasm32-wasip2 has real WASI sockets
-# instead; see src/wasi_http.rs for what that build does instead of it.
+# instead; see src/wasi_http/ for what that build does instead of it.
 [target.'cfg(not(target_os = "wasi"))'.dependencies]
 reqwest.workspace = true
 
@@ -56,5 +57,7 @@ wasip2 = "1"
 test-tls = ["dep:rcgen"]
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "test-util"] }
+# The test servers speak both protocols over TLS with certificates of their own.
+hyper = { version = "1", default-features = false, features = ["server", "http1", "http2"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "ring", "pem"] }
-tokio = { workspace = true, features = ["io-util"] }

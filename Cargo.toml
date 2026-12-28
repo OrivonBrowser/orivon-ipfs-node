@@ -28,7 +28,9 @@ clap = { version = "4", features = ["derive"] }
 data-encoding = "2"
 futures = "0.3"
 http = "1"
-libp2p = { version = "0.56", default-features = false, features = ["autonat", "dns", "ed25519", "identify", "kad", "macros", "noise", "ping", "quic", "relay", "rsa", "tcp", "tls", "tokio", "websocket", "yamux"] }
+http-body = "1"
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "service", "tokio"] }
+libp2p = { version = "0.56", default-features = false, features = ["autonat", "dcutr", "dns", "ed25519", "identify", "kad", "macros", "noise", "ping", "quic", "relay", "rsa", "tcp", "tls", "tokio", "websocket", "yamux"] }
 libp2p-identity = { version = "0.2", features = ["ed25519", "peerid", "rand", "rsa"] }
 libp2p-stream = "0.4.0-alpha"
 mime_guess = "2"
@@ -68,6 +70,15 @@ orivon-ipfs-serve = { path = "crates/orivon-ipfs-serve" }
 # libp2p-tcp already tolerates. Native builds are unaffected.
 [patch.crates-io]
 if-watch = { path = "vendor/if-watch" }
+# libp2p-tcp 0.44.1 binds a dial to a port only when one of its own listeners holds that port. A node
+# with no listener, one reached through a relay, has no port of its own to dial from, so a hole punch
+# has no stable address to name. The vendored copy is the release with one option added,
+# `Config::dial_from_port`; vendor/libp2p-tcp/ORIVON.md has the change.
+libp2p-tcp = { path = "vendor/libp2p-tcp" }
+# libp2p-dcutr 0.14.1 tells the remote peer to dial only the addresses other peers report for the
+# node. The vendored copy is the release with a way to name them instead; vendor/libp2p-dcutr/ORIVON.md
+# has the change.
+libp2p-dcutr = { path = "vendor/libp2p-dcutr" }
 # libp2p-kad 0.48.0 hands a lookup's caller the ids of the providers it found and drops the
 # addresses their records carried. A provider that is a DHT client behind a circuit relay has no
 # other address anywhere, so a lookup could never reach it. vendor/libp2p-kad/ORIVON.md has the
@@ -75,7 +86,10 @@ if-watch = { path = "vendor/if-watch" }
 libp2p-kad = { path = "vendor/libp2p-kad" }
 # libp2p-stream 0.4.0-alpha keeps one inbound stream that nobody has taken yet and drops the
 # others, and an outbound one asked for just as its connection opens never comes. Either way an
-# answer is lost. vendor/libp2p-stream/ORIVON.md has the changes (src/shared.rs, src/behaviour.rs).
+# answer is lost. It also opens a stream on a random connection of the peer, a circuit that is about
+# to close after a hole punch included, and opens the streams of one connection one at a time, each after
+# the last one's round trip. vendor/libp2p-stream/ORIVON.md has the changes (src/shared.rs,
+# src/behaviour.rs, src/handler.rs).
 libp2p-stream = { path = "vendor/libp2p-stream" }
 # Single-threaded runtime: `runtime::blocking::pool::spawn_task` on
 # wasi runs the blocking closure inline on the calling thread instead of

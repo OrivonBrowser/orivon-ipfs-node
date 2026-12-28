@@ -8,9 +8,10 @@ use crate::keepalive;
 use crate::kept::KeptBlocks;
 use crate::p2p::{
     assumed_address, split_p2p, NodeStatus, P2p, P2pConfig, ProvideError, IDLE_CONNECTION_TIMEOUT as P2P_IDLE_TIMEOUT,
-    KAD_QUERY_TIMEOUT, MAX_CONNECTIONS_PER_PEER, MAX_INBOUND_CONNECTIONS, MAX_OUTBOUND_CONNECTIONS, MAX_PENDING_INBOUND,
+    KAD_PARALLELISM, KAD_PEER_TIMEOUT, KAD_QUERY_TIMEOUT, MAX_CONNECTIONS_PER_PEER, MAX_INBOUND_CONNECTIONS, MAX_OUTBOUND_CONNECTIONS, MAX_PENDING_INBOUND,
 };
 use crate::provide::AddOutcome;
+use crate::put::{wait_for_peers, PutWatch};
 use crate::relay::parse_relays;
 use cid::Cid;
 use futures::stream::select_all;
@@ -32,9 +33,11 @@ use libp2p_tcp as tcp;
 #[cfg(not(target_os = "wasi"))]
 use libp2p::{dns, tcp};
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{mpsc, oneshot, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::{timeout, Instant};
 
 /// How long `dial` waits for the connection.
@@ -58,6 +61,10 @@ const GIVE_UP_AFTER: Duration = Duration::from_secs(60 * 60);
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 const OPEN_STREAM_TIMEOUT: Duration = Duration::from_secs(10);
 const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Times a Bitswap reply is sent before it is given up on.
+const REPLY_ATTEMPTS: usize = 3;
+/// How long a failed reply waits for the connections to the peer to change before it is sent again.
+const CONNECTION_CHANGE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum DialError {
@@ -119,6 +126,11 @@ enum Command {
     Status {
         respond: oneshot::Sender<Result<NodeStatus, ProvideError>>,
     },
+    PutRecord {
+        key: Vec<u8>,
+        value: Vec<u8>,
+        respond: oneshot::Sender<Result<PutWatch, ProvideError>>,
+    },
 }
 
 #[derive(Clone)]
@@ -147,7 +159,17 @@ impl ServeNode {
         allow_local: bool,
         p2p: Option<P2pConfig>,
     ) -> Result<Self, StartError> {
-        let keypair = Keypair::generate_ed25519();
+        Self::start_with_identity(kept, allow_local, p2p, Keypair::generate_ed25519()).await
+    }
+
+    /// `start_with_p2p` under a key the caller keeps, so the node has the same name on the network
+    /// each time it starts.
+    pub async fn start_with_identity(
+        kept: KeptBlocks,
+        allow_local: bool,
+        p2p: Option<P2pConfig>,
+        keypair: Keypair,
+    ) -> Result<Self, StartError> {
         let peer_id = keypair.public().to_peer_id();
         let relays = match &p2p {
             Some(config) => parse_relays(&config.relays, allow_local).map_err(StartError)?,
@@ -242,6 +264,25 @@ impl ServeNode {
         .await
     }
 
+    /// Stores a record (an IPNS record, say) under `key` on the peers closest to it, and returns
+    /// how many took it, once the put is over. The node must have a DHT; it need not be reachable.
+    pub async fn put_record(&self, key: Vec<u8>, value: Vec<u8>) -> Result<usize, ProvideError> {
+        let mut watch = self.start_put(key, value).await?;
+        Ok(wait_for_peers(&mut watch, usize::MAX).await.peers)
+    }
+
+    /// Starts storing a record under `key` on the peers closest to it, and returns at once with what
+    /// to watch: how many peers hold the record so far, and `done` when the put is over. The put
+    /// goes on whether or not anyone watches. The node must have a DHT; it need not be reachable.
+    pub async fn start_put(&self, key: Vec<u8>, value: Vec<u8>) -> Result<PutWatch, ProvideError> {
+        self.ask(|respond| Command::PutRecord {
+            key,
+            value,
+            respond,
+        })
+        .await
+    }
+
     /// Stops announcing `cid`; false when it was not being announced.
     pub async fn unprovide(&self, cid: Cid) -> Result<bool, ProvideError> {
         self.ask(|respond| Command::Unprovide { cid, respond }).await
@@ -282,18 +323,28 @@ fn start_listening(
         .parse()
         .expect("a listen address");
     let mut accepted = Vec::new();
-    match swarm.listen_on(v4.clone()) {
-        Ok(_) => accepted.push(v4),
-        Err(err) => {
-            return Err(StartError(format!(
-                "cannot listen on port {}: {err}",
-                config.port
-            )))
+    if config.port == 0 {
+        // No listener: a peer reaches the node only through a relay's reservation, a named one
+        // or one found while punching.
+        if relays.is_empty() && config.punch_port.is_none() && !config.dial_only {
+            return Err(StartError(
+                "a node with no listener is reached through a relay, and none was named".into(),
+            ));
         }
-    }
-    match swarm.listen_on(v6.clone()) {
-        Ok(_) => accepted.push(v6),
-        Err(err) => tracing::warn!(addr = %v6, %err, "not listening over IPv6"),
+    } else {
+        match swarm.listen_on(v4.clone()) {
+            Ok(_) => accepted.push(v4),
+            Err(err) => {
+                return Err(StartError(format!(
+                    "cannot listen on port {}: {err}",
+                    config.port
+                )))
+            }
+        }
+        match swarm.listen_on(v6.clone()) {
+            Ok(_) => accepted.push(v6),
+            Err(err) => tracing::warn!(addr = %v6, %err, "not listening over IPv6"),
+        }
     }
     let behaviour = swarm.behaviour_mut();
     if let Some(dht) = &config.dht {
@@ -312,7 +363,7 @@ fn start_listening(
             }
         }
     }
-    if config.assume_public {
+    if config.assume_public && config.port != 0 {
         swarm.add_external_address(assumed_address(config.port));
     }
     let now = Instant::now();
@@ -332,6 +383,7 @@ pub(crate) struct Behaviour {
     pub(crate) kad: Toggle<kad::Behaviour<MemoryStore>>,
     pub(crate) autonat: Toggle<autonat::v1::Behaviour>,
     pub(crate) relay_client: Toggle<relay::client::Behaviour>,
+    pub(crate) dcutr: Toggle<libp2p::dcutr::Behaviour>,
 }
 
 async fn build_swarm(
@@ -341,7 +393,14 @@ async fn build_swarm(
     relays: bool,
 ) -> Result<libp2p::Swarm<Behaviour>, StartError> {
     let noise_config = noise::Config::new(keypair).map_err(|err| StartError(err.to_string()))?;
-    let tcp_transport = tcp::tokio::Transport::new(tcp::Config::default())
+    // A node that punches dials from one local port, whatever it dials, so that a relay and a
+    // visitor see the same address of the node.
+    let punch = p2p.and_then(|config| config.punch_port);
+    let tcp_config = match punch {
+        Some(port) => tcp::Config::default().dial_from_port(port),
+        None => tcp::Config::default(),
+    };
+    let tcp_transport = tcp::tokio::Transport::new(tcp_config)
         .upgrade(UpgradeVersion::V1Lazy)
         .authenticate(noise_config)
         .multiplex(yamux::Config::default())
@@ -361,7 +420,7 @@ async fn build_swarm(
     let local_peer = keypair.public().to_peer_id();
     // A relay client turns `<relay>/p2p/<id>/p2p-circuit` into a place to listen, through a
     // reservation on that relay; its transport is tried before the direct one.
-    let (transport, relay_client) = if relays {
+    let (transport, relay_client) = if relays || punch.is_some() {
         let (relay_transport, relay_client) = relay::client::new(local_peer);
         let relay_transport = relay_transport
             .upgrade(UpgradeVersion::V1Lazy)
@@ -401,8 +460,9 @@ async fn build_swarm(
         limits: connection_limits::Behaviour::new(limits),
         keepalive: p2p.map(|_| keepalive::Behaviour::default()).into(),
         kad: dht.then(|| kad_behaviour(local_peer)).into(),
+        // A node with no listener cannot be dialed back, so there is nothing for AutoNAT to test.
         autonat: p2p
-            .filter(|config| config.dht.is_some() && !config.assume_public)
+            .filter(|config| config.dht.is_some() && !config.assume_public && config.port != 0)
             .map(|config| {
                 let mut autonat_config = config.autonat.clone();
                 autonat_config.only_global_ips = !allow_local;
@@ -410,6 +470,11 @@ async fn build_swarm(
             })
             .into(),
         relay_client: relay_client.into(),
+        // The relays decide the one address a visitor is told, so the behaviour is given it by the
+        // node and told nothing else.
+        dcutr: punch
+            .map(|_| libp2p::dcutr::Behaviour::with_named_candidates(local_peer))
+            .into(),
     };
     let config = libp2p::swarm::Config::with_executor(|future| {
         tokio::spawn(future);
@@ -426,9 +491,17 @@ async fn build_swarm(
 fn kad_behaviour(local_peer: PeerId) -> kad::Behaviour<MemoryStore> {
     let mut config = kad::Config::new(kad::PROTOCOL_NAME);
     config.set_query_timeout(KAD_QUERY_TIMEOUT);
+    config.set_parallelism(std::num::NonZeroUsize::new(KAD_PARALLELISM).unwrap_or(std::num::NonZeroUsize::MIN));
+    config.set_peer_timeout(KAD_PEER_TIMEOUT);
+    // go-libp2p peers send a closer-peers list longer than the library's 16 KiB packet limit.
+    config.set_max_packet_size(orivon_ipfs_core::DHT_MAX_MESSAGE_BYTES);
     // The node decides when to announce: only while it is reachable.
     config.set_provider_publication_interval(None);
     config.set_periodic_bootstrap_interval(None);
+    // Nor does the swarm send a record on its own schedule: the owner of the record says when.
+    config.set_publication_interval(None);
+    config.set_replication_interval(None);
+    config.set_record_ttl(None);
     let store = MemoryStore::with_config(
         local_peer,
         MemoryStoreConfig {
@@ -510,6 +583,65 @@ impl Keep {
     }
 }
 
+/// How many times the swarm's connections have opened or closed, and a way to wait for the next
+/// change. A reply that failed because its connection closed is sent again once the swarm has
+/// taken the connection out of the ones it chooses from, not after a guess.
+#[derive(Default)]
+struct Links {
+    generation: AtomicU64,
+    changed: Notify,
+}
+
+impl Links {
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    fn changed(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    /// True once the connections have changed since `seen`, false if `limit` passes first.
+    async fn changed_since(&self, seen: u64, limit: Duration) -> bool {
+        let wait = async {
+            loop {
+                let notified = self.changed.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if self.generation() != seen {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        timeout(limit, wait).await.is_ok()
+    }
+}
+
+/// Sends a reply with `send`, and again, up to [`REPLY_ATTEMPTS`] times, each after the swarm's
+/// connections changed, when it fails. The first attempt can land on a circuit through a relay
+/// that closes right after a hole punch; the next one finds the direct connection.
+async fn reply_on_best_connection<F, Fut>(links: &Links, mut send: F) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let mut attempt = 1;
+    loop {
+        let seen = links.generation();
+        match send().await {
+            Ok(()) => return Ok(()),
+            Err(err) if attempt < REPLY_ATTEMPTS => {
+                tracing::debug!(%err, attempt, "bitswap reply not sent, waiting for the connections to change");
+                attempt += 1;
+                links.changed_since(seen, CONNECTION_CHANGE_WAIT).await;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
 /// Counts open inbound streams, in all and per peer.
 #[derive(Clone)]
 struct StreamLimits {
@@ -577,6 +709,7 @@ async fn run<S>(
     let mut first_addr = HashMap::<PeerId, Multiaddr>::new();
     let mut keep = HashMap::<PeerId, Keep>::new();
     let limits = StreamLimits::new(MAX_STREAMS, MAX_STREAMS_PER_PEER);
+    let links = Arc::new(Links::default());
     let mut tick = tokio::time::interval(REDIAL_TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -598,6 +731,15 @@ async fn run<S>(
                             Some(p2p) => Ok(p2p.unprovide(&mut swarm, &cid, Instant::now())),
                             None => Err(ProvideError::NotEnabled),
                         });
+                        continue;
+                    }
+                    Command::PutRecord { key, value, respond } => {
+                        match p2p.as_mut() {
+                            Some(p2p) => p2p.put_record(&mut swarm, key, value, respond),
+                            None => {
+                                let _ = respond.send(Err(ProvideError::NotEnabled));
+                            }
+                        }
                         continue;
                     }
                     Command::Status { respond } => {
@@ -652,6 +794,7 @@ async fn run<S>(
                 match event {
                 SwarmEvent::ConnectionEstablished { peer_id, .. } => {
                     let now = Instant::now();
+                    links.changed();
                     connected.insert(peer_id);
                     dialing.remove(&peer_id);
                     if let Some(addr) = first_addr.remove(&peer_id) {
@@ -668,11 +811,13 @@ async fn run<S>(
                     }
                 }
                 SwarmEvent::ConnectionClosed { peer_id, num_established: 0, .. } => {
+                    links.changed();
                     connected.remove(&peer_id);
                     if let Some(entry) = keep.get_mut(&peer_id) {
                         entry.closed(Instant::now());
                     }
                 }
+                SwarmEvent::ConnectionClosed { .. } => links.changed(),
                 SwarmEvent::OutgoingConnectionError { peer_id: Some(peer_id), error, .. } => {
                     // Only a dial this task started counts; anything else is not ours to act on.
                     if dialing.remove(&peer_id) {
@@ -694,7 +839,7 @@ async fn run<S>(
                 match limits.try_acquire(peer) {
                     Some(permit) => {
                         tokio::spawn(serve_stream(
-                            peer, stream, version, kept.clone(), control.clone(), permit,
+                            peer, stream, version, kept.clone(), control.clone(), links.clone(), permit,
                         ));
                     }
                     None => tracing::debug!(%peer, "inbound bitswap stream dropped: too many open"),
@@ -814,6 +959,7 @@ async fn serve_stream(
     version: Version,
     kept: KeptBlocks,
     control: Control,
+    links: Arc<Links>,
     _permit: StreamPermit,
 ) {
     loop {
@@ -840,7 +986,7 @@ async fn serve_stream(
             tracing::debug!(%peer, entries, blocks, presences, "bitswap wantlist");
         }
         if !replies.is_empty() {
-            match send_replies(&control, peer, version, &replies).await {
+            match reply_on_best_connection(&links, || send_replies(&control, peer, version, &replies)).await {
                 Ok(()) => tracing::debug!(%peer, messages = replies.len(), "bitswap reply sent"),
                 Err(err) => tracing::debug!(%peer, %err, "bitswap reply not sent"),
             }
@@ -1064,6 +1210,71 @@ mod tests {
         // A connected peer is never dropped.
         entry.established(now);
         assert!(!entry.expired(now + GIVE_UP_AFTER));
+    }
+
+    #[tokio::test]
+    async fn a_wait_for_the_connections_ends_when_they_change_and_not_before() {
+        let links = Arc::new(Links::default());
+        let seen = links.generation();
+        assert!(
+            !links.changed_since(seen, Duration::from_millis(50)).await,
+            "nothing changed"
+        );
+        let other = links.clone();
+        let waiting = tokio::spawn(async move { other.changed_since(seen, Duration::from_secs(30)).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        links.changed();
+        assert!(waiting.await.unwrap(), "woken by the change");
+        assert!(
+            links.changed_since(seen, Duration::from_millis(50)).await,
+            "a change that already happened is not waited for"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_fails_is_sent_again_after_the_connections_change() {
+        let links = Arc::new(Links::default());
+        let attempts = Arc::new(AtomicU64::new(0));
+        let (count, changer) = (attempts.clone(), links.clone());
+        let started = std::time::Instant::now();
+        let result = reply_on_best_connection(&links, move || {
+            let (count, changer) = (count.clone(), changer.clone());
+            async move {
+                if count.fetch_add(1, Ordering::SeqCst) == 0 {
+                    // The circuit closed under the reply; the swarm hears of it a moment later.
+                    tokio::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                        changer.changed();
+                    });
+                    Err("connection is closed".to_string())
+                } else {
+                    Ok(())
+                }
+            }
+        })
+        .await;
+        assert_eq!(result, Ok(()));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert!(started.elapsed() < Duration::from_secs(1), "sent again when the change came, not after the wait");
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_keeps_failing_is_given_up_on_after_three_attempts() {
+        let links = Arc::new(Links::default());
+        let attempts = Arc::new(AtomicU64::new(0));
+        let count = attempts.clone();
+        let changer = links.clone();
+        let result = reply_on_best_connection(&links, move || {
+            let (count, changer) = (count.clone(), changer.clone());
+            async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                changer.changed();
+                Err("connection is closed".to_string())
+            }
+        })
+        .await;
+        assert_eq!(result, Err("connection is closed".to_string()));
+        assert_eq!(attempts.load(Ordering::SeqCst), REPLY_ATTEMPTS as u64);
     }
 
     #[test]

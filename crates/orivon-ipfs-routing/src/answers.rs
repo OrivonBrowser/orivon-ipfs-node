@@ -27,18 +27,21 @@ impl Transports {
         quic: cfg!(not(target_os = "wasi")),
     };
 
-    /// Whether `addr` needs a transport this build does not have.
+    /// Whether `addr` needs a transport this build does not have. No build's swarm speaks HTTP, or TLS
+    /// with nothing said to be inside it.
     pub fn lacks(&self, addr: &Multiaddr) -> bool {
-        let (mut websocket, mut quic, mut tcp) = (false, false, false);
+        let (mut websocket, mut quic, mut tcp, mut tls) = (false, false, false, false);
         for protocol in addr.iter() {
             match protocol {
+                Protocol::Http | Protocol::Https => return true,
+                Protocol::Tls => tls = true,
                 Protocol::Ws(_) | Protocol::Wss(_) => websocket = true,
                 Protocol::Quic | Protocol::QuicV1 => quic = true,
                 Protocol::Tcp(_) => tcp = true,
                 _ => {}
             }
         }
-        (websocket && !self.websocket) || (quic && !tcp && !self.quic)
+        (tls && !websocket) || (websocket && !self.websocket) || (quic && !tcp && !self.quic)
     }
 
     fn dials(&self, addr: &str) -> bool {
@@ -51,9 +54,7 @@ impl Transports {
                 Protocol::Tcp(_) => tcp = true,
                 Protocol::Quic | Protocol::QuicV1 => quic = true,
                 Protocol::Dnsaddr(_) => dnsaddr = true,
-                Protocol::Http
-                | Protocol::Https
-                | Protocol::WebTransport
+                Protocol::WebTransport
                 | Protocol::WebRTC
                 | Protocol::WebRTCDirect
                 | Protocol::P2pWebRtcDirect

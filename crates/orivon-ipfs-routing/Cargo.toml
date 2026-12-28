@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 cid.workspace = true
 async-trait.workspace = true
+orivon-ipfs-core.workspace = true
 orivon-ipfs-dns.workspace = true
 orivon-ipfs-namesys.workspace = true
 futures.workspace = true

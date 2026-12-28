@@ -8,7 +8,7 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 const FIRST: &[u8] = b"first block of the site";
 const SECOND: &[u8] = b"second block of the site";
 
-enum Answer {
+pub(crate) enum Answer {
     Hang,
     Drop,
     Status(u16, &'static str),
@@ -16,9 +16,9 @@ enum Answer {
     Late(Duration, Vec<u8>),
 }
 
-struct Server {
-    addr: std::net::SocketAddr,
-    requests: Arc<AtomicU64>,
+pub(crate) struct Server {
+    pub(crate) addr: std::net::SocketAddr,
+    pub(crate) requests: Arc<AtomicU64>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -29,7 +29,7 @@ impl Drop for Server {
 }
 
 /// `answer` gets the request line and how many requests came before it.
-async fn serve(answer: impl Fn(&str, u64) -> Answer + Send + Sync + 'static) -> Server {
+pub(crate) async fn serve(answer: impl Fn(&str, u64) -> Answer + Send + Sync + 'static) -> Server {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let requests = Arc::new(AtomicU64::new(0));
@@ -231,6 +231,17 @@ async fn a_missing_block_says_nothing_about_the_servers_others() {
 }
 
 #[tokio::test]
+async fn a_server_that_says_it_lacks_the_block_is_asked_once() {
+    for status in [404, 410, 451] {
+        let server = serve(move |_, _| Answer::Status(status, "")).await;
+        let retriever = knowing(memory(), &[&server]);
+
+        assert!(fetch(&retriever, FIRST).await.is_err());
+        assert_eq!(server.requests.load(Ordering::SeqCst), 1, "{status}");
+    }
+}
+
+#[tokio::test]
 async fn retry_after_is_waited_for() {
     let server = serve(|line, before| match before {
         0 => Answer::Status(429, "retry-after: 3\r\n"),
@@ -339,14 +350,11 @@ async fn the_wasi_client_waits_out_a_slow_body_and_drops_a_silent_one() {
     let get = |server: &Server| {
         let url = format!("http://{}/", server.addr);
         async move {
-            orivon_ipfs_namesys::wasi_http::get_allow_plaintext_while_moving(
-                &url,
-                &[],
-                silence,
-                1024,
-                |_| {},
-            )
-            .await
+            let options = GetOptions {
+                max_silence: Some(silence),
+                ..GetOptions::new(Duration::from_secs(60))
+            };
+            orivon_ipfs_namesys::wasi_http::get_allow_plaintext_with(&url, &[], 1024, options).await
         }
     };
     assert_eq!(get(&slow).await.unwrap().body, FIRST);
@@ -543,11 +551,11 @@ async fn refusing() -> Server {
 }
 
 /// A directory that answers with `body` once the other's answer has been used.
-async fn slow_directory(body: Vec<u8>) -> Server {
+pub(crate) async fn slow_directory(body: Vec<u8>) -> Server {
     serve(move |_, _| Answer::Late(Duration::from_millis(1500), body.clone())).await
 }
 
-async fn quick_directory(body: Vec<u8>) -> Server {
+pub(crate) async fn quick_directory(body: Vec<u8>) -> Server {
     serve(move |_, _| Answer::Body(body.clone())).await
 }
 

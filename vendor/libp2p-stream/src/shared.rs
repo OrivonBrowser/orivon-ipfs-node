@@ -8,6 +8,7 @@ use futures::channel::mpsc;
 use libp2p_identity::PeerId;
 use libp2p_swarm::{ConnectionId, Stream, StreamProtocol};
 use rand::seq::IteratorRandom as _;
+use std::collections::HashSet;
 
 use crate::{handler::NewStream, AlreadyRegistered, IncomingStreams};
 
@@ -24,6 +25,8 @@ pub(crate) struct Shared {
 
     connections: HashMap<ConnectionId, PeerId>,
     senders: HashMap<ConnectionId, mpsc::Sender<NewStream>>,
+    /// The connections that run through a circuit relay.
+    relayed: HashSet<ConnectionId>,
 
     /// Tracks channel pairs for a peer whilst we are dialing them.
     pending_channels: HashMap<PeerId, (mpsc::Sender<NewStream>, mpsc::Receiver<NewStream>)>,
@@ -47,6 +50,7 @@ impl Shared {
             dial_sender,
             connections: Default::default(),
             senders: Default::default(),
+            relayed: Default::default(),
             pending_channels: Default::default(),
             supported_inbound_protocols: Default::default(),
         }
@@ -109,6 +113,13 @@ impl Shared {
     pub(crate) fn on_connection_closed(&mut self, conn: ConnectionId) {
         self.connections.remove(&conn);
         self.senders.remove(&conn);
+        self.relayed.remove(&conn);
+    }
+
+    /// Records that `conn` runs through a circuit relay, so a stream is opened on a direct
+    /// connection to the same peer instead when there is one.
+    pub(crate) fn mark_relayed(&mut self, conn: ConnectionId) {
+        self.relayed.insert(conn);
     }
 
     pub(crate) fn on_dial_failure(&mut self, peer: PeerId, reason: String) {
@@ -127,11 +138,17 @@ impl Shared {
     }
 
     pub(crate) fn sender(&mut self, peer: PeerId) -> mpsc::Sender<NewStream> {
-        let maybe_sender = self
-            .connections
-            .iter()
-            .filter_map(|(c, p)| (p == &peer).then_some(c))
+        // A direct connection to the peer, else any: a connection through a relay is limited, and
+        // one that was only needed to set up a direct connection closes soon after it exists.
+        let of_peer = || {
+            self.connections
+                .iter()
+                .filter_map(|(c, p)| (p == &peer).then_some(c))
+        };
+        let maybe_sender = of_peer()
+            .filter(|c| !self.relayed.contains(*c))
             .choose(&mut rand::thread_rng())
+            .or_else(|| of_peer().choose(&mut rand::thread_rng()))
             .and_then(|c| self.senders.get(c));
 
         match maybe_sender {
@@ -178,5 +195,69 @@ impl Shared {
         self.senders.insert(connection, sender);
 
         receiver
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn peer(text: &str) -> PeerId {
+        text.parse().unwrap()
+    }
+
+    fn shared() -> Shared {
+        Shared::new(mpsc::channel(0).0)
+    }
+
+    fn connect(shared: &mut Shared, peer: PeerId, id: usize, relayed: bool) -> ConnectionId {
+        let conn = ConnectionId::new_unchecked(id);
+        let _receiver = shared.receiver(peer, conn);
+        shared.on_connection_established(conn, peer);
+        if relayed {
+            shared.mark_relayed(conn);
+        }
+        conn
+    }
+
+    fn is_sender_of(shared: &Shared, sender: &mpsc::Sender<NewStream>, conn: ConnectionId) -> bool {
+        sender.same_receiver(shared.senders.get(&conn).unwrap())
+    }
+
+    const ALICE: &str = "12D3KooWNDpFqyse9kR7aZwgEzh4U1mL6Zz6jEuRNFXJxL5D2KPP";
+    const BOB: &str = "12D3KooWJdw4Tux8MAkbsVY6nLNtLnM25jS2EGNC7AFiJRQ6H7Cu";
+
+    #[test]
+    fn a_stream_opens_on_a_direct_connection_when_there_is_one() {
+        let alice = peer(ALICE);
+        let mut shared = shared();
+        let relayed = connect(&mut shared, alice, 1, true);
+        let direct = connect(&mut shared, alice, 2, false);
+        let other = connect(&mut shared, peer(BOB), 3, false);
+        for _ in 0..64 {
+            let sender = shared.sender(alice);
+            assert!(is_sender_of(&shared, &sender, direct));
+            assert!(!is_sender_of(&shared, &sender, relayed));
+            assert!(!is_sender_of(&shared, &sender, other));
+        }
+    }
+
+    #[test]
+    fn a_stream_opens_on_a_relayed_connection_when_it_is_the_only_one() {
+        let alice = peer(ALICE);
+        let mut shared = shared();
+        let relayed = connect(&mut shared, alice, 1, true);
+        let sender = shared.sender(alice);
+        assert!(is_sender_of(&shared, &sender, relayed));
+    }
+
+    #[test]
+    fn a_closed_relayed_connection_is_forgotten() {
+        let alice = peer(ALICE);
+        let mut shared = shared();
+        let relayed = connect(&mut shared, alice, 1, true);
+        shared.on_connection_closed(relayed);
+        assert!(!shared.relayed.contains(&relayed));
+        assert!(shared.connections.is_empty());
     }
 }

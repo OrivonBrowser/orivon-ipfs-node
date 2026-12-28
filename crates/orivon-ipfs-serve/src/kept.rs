@@ -31,11 +31,25 @@ struct Inner {
     bytes: usize,
 }
 
+/// Where [`KeptBlocks`] looks when its own table lacks a block: a source that holds blocks the
+/// node was not given by `POST /blocks` and offers only the ones its owner chose to offer.
+pub type Lender = Arc<dyn Fn(&Cid) -> Option<Bytes> + Send + Sync>;
+
+#[derive(Clone)]
+struct LenderFn(Lender);
+
+impl std::fmt::Debug for LenderFn {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Lender")
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct KeptBlocks {
     inner: Arc<Mutex<Inner>>,
     max_bytes: usize,
     max_blocks: usize,
+    lender: Option<LenderFn>,
 }
 
 impl Default for KeptBlocks {
@@ -54,7 +68,16 @@ impl KeptBlocks {
             inner: Arc::default(),
             max_bytes,
             max_blocks,
+            lender: None,
         }
+    }
+
+    /// Adds a second place to read from: `get` asks `lender` for a block the table does not hold.
+    /// The table stays the only place blocks are written; the lender decides what it offers, and
+    /// is trusted to offer nothing its owner did not choose to provide.
+    pub fn with_lender(mut self, lender: Lender) -> Self {
+        self.lender = Some(LenderFn(lender));
+        self
     }
 
     /// Keeps every block or none: when the new blocks would take the table above its byte or block
@@ -88,10 +111,14 @@ impl KeptBlocks {
         Ok(())
     }
 
-    /// The block's bytes, shared with the table: cloning them copies nothing.
+    /// The block's bytes, shared with the table: cloning them copies nothing. A block the table
+    /// lacks is asked of the lender, if there is one.
     pub fn get(&self, cid: &Cid) -> Option<Bytes> {
-        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.blocks.get(&cid.hash().to_bytes()).cloned()
+        let held = {
+            let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            inner.blocks.get(&cid.hash().to_bytes()).cloned()
+        };
+        held.or_else(|| self.lender.as_ref().and_then(|lender| (lender.0)(cid)))
     }
 
     pub fn len(&self) -> usize {
@@ -127,6 +154,18 @@ mod tests {
         let (cid, _) = block(b"one");
         assert_eq!(&kept.get(&cid).unwrap()[..], b"one");
         assert!(kept.get(&block(b"three").0).is_none());
+    }
+
+    #[test]
+    fn a_block_the_table_lacks_is_asked_of_the_lender_and_never_kept() {
+        let (one, _) = block(b"lent");
+        let lent = one;
+        let kept = KeptBlocks::default().with_lender(Arc::new(move |cid: &Cid| {
+            (cid == &lent).then(|| Bytes::from_static(b"lent"))
+        }));
+        assert_eq!(&kept.get(&one).unwrap()[..], b"lent");
+        assert!(kept.get(&block(b"other").0).is_none());
+        assert!(kept.is_empty(), "a lent block is not written to the table");
     }
 
     #[test]

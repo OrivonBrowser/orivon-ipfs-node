@@ -152,6 +152,7 @@ impl QueryPool {
         let cfg = ClosestPeersIterConfig {
             num_results,
             parallelism: self.config.parallelism,
+            peer_timeout: self.config.peer_timeout,
             ..ClosestPeersIterConfig::default()
         };
 
@@ -261,6 +262,10 @@ pub(crate) struct QueryConfig {
     ///
     /// See [`crate::behaviour::Config::set_parallelism`] for details.
     pub(crate) parallelism: NonZeroUsize,
+    /// How long a peer of an iterative query may take to answer before the query goes on without it.
+    ///
+    /// See [`crate::behaviour::Config::set_peer_timeout`] for details.
+    pub(crate) peer_timeout: Duration,
     /// Whether to use disjoint paths on iterative lookups.
     ///
     /// See [`crate::behaviour::Config::disjoint_query_paths`] for details.
@@ -273,6 +278,7 @@ impl Default for QueryConfig {
             timeout: Duration::from_secs(60),
             replication_factor: NonZeroUsize::new(K_VALUE.get()).expect("K_VALUE > 0"),
             parallelism: ALPHA_VALUE,
+            peer_timeout: ClosestPeersIterConfig::default().peer_timeout,
             disjoint_query_paths: false,
         }
     }

@@ -98,7 +98,7 @@ NODE_PREFIX=()
 NODE_HOST=127.0.0.1
 start_node() { # start_node <extra node arguments...>
   API_PORT=$(free_port); P2P_PORT=$(free_port); API="http://$NODE_HOST:$API_PORT"
-  "${NODE_PREFIX[@]}" "${CMD[@]}" --serve --api-key "$KEY" --addr "$NODE_HOST:$API_PORT" --p2p-port "$P2P_PORT" \
+  "${NODE_PREFIX[@]}" "${CMD[@]}" --keep --serve --api-key "$KEY" --addr "$NODE_HOST:$API_PORT" --p2p-port "$P2P_PORT" \
     "$@" >"$SCRATCH/node.log" 2>&1 &
   NODE_PID=$!
   PIDS+=("$NODE_PID")
@@ -160,7 +160,7 @@ if [ "$PART" = 2 ]; then
   sleep 2
 
   start_node --online --routing-mode light-dht --test-bootstrap "$C_ADDR/p2p/$C_PEER,$D_ADDR/p2p/$D_PEER"
-  expect "features with a DHT" "serve,listen,provide" "$(features)"
+  expect "features with a DHT" "add,pin,car,serve,listen,provide" "$(features)"
   post_blocks "$SCRATCH/site.car"
   expect "provide a kept block" 202 "$(provide_status "$ROOT")"
   STATUS=$(curl -s "${H[@]}" "$API/status")
@@ -237,7 +237,7 @@ say "root $ROOT, car $(wc -c < "$SCRATCH/site.car") bytes"
 say "== part 1: inbound =="
 start_node --online --routing-mode offline
 expect "health is open" 200 "$(curl -s -o /dev/null -w '%{http_code}' "$API/health")"
-expect "features without a DHT" "serve,listen" "$(features)"
+expect "features without a DHT" "add,pin,car,serve,listen" "$(features)"
 expect "status needs the key" 401 "$(curl -s -o /dev/null -w '%{http_code}' "$API/status")"
 expect "provide needs the key" 401 "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d '{}' "$API/provide")"
 RESULT=$(curl -s -X POST "${H[@]}" --data-binary @"$SCRATCH/site.car" "$API/blocks")
