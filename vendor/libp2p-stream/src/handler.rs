@@ -23,10 +23,6 @@ pub struct Handler {
     shared: Arc<Mutex<Shared>>,
 
     receiver: mpsc::Receiver<NewStream>,
-    pending_upgrade: Option<(
-        StreamProtocol,
-        oneshot::Sender<Result<Stream, OpenStreamError>>,
-    )>,
 }
 
 impl Handler {
@@ -38,7 +34,6 @@ impl Handler {
         Self {
             shared,
             receiver,
-            pending_upgrade: None,
             remote,
         }
     }
@@ -50,7 +45,9 @@ impl ConnectionHandler for Handler {
     type InboundProtocol = Upgrade;
     type OutboundProtocol = Upgrade;
     type InboundOpenInfo = ();
-    type OutboundOpenInfo = ();
+    /// Who waits for the stream. Each request carries its own, so any number are negotiated side
+    /// by side and answered in the order the remote answers them.
+    type OutboundOpenInfo = NewStream;
 
     fn listen_protocol(&self) -> swarm::SubstreamProtocol<Self::InboundProtocol> {
         swarm::SubstreamProtocol::new(
@@ -64,25 +61,22 @@ impl ConnectionHandler for Handler {
     fn poll(
         &mut self,
         cx: &mut Context<'_>,
-    ) -> Poll<swarm::ConnectionHandlerEvent<Self::OutboundProtocol, (), Self::ToBehaviour>> {
-        if self.pending_upgrade.is_some() {
-            return Poll::Pending;
-        }
-
-        match self.receiver.poll_next_unpin(cx) {
-            Poll::Ready(Some(new_stream)) => {
-                self.pending_upgrade = Some((new_stream.protocol.clone(), new_stream.sender));
-                return Poll::Ready(swarm::ConnectionHandlerEvent::OutboundSubstreamRequest {
-                    protocol: swarm::SubstreamProtocol::new(
-                        Upgrade {
-                            supported_protocols: vec![new_stream.protocol],
-                        },
-                        (),
-                    ),
-                });
+    ) -> Poll<swarm::ConnectionHandlerEvent<Self::OutboundProtocol, NewStream, Self::ToBehaviour>>
+    {
+        // `None` when every sender is gone: no more work to do.
+        while let Poll::Ready(Some(new_stream)) = self.receiver.poll_next_unpin(cx) {
+            // Nobody waits for it any more: opening it would only be a stream to reset.
+            if new_stream.sender.is_canceled() {
+                continue;
             }
-            Poll::Ready(None) => {} // Sender is gone, no more work to do.
-            Poll::Pending => {}
+            return Poll::Ready(swarm::ConnectionHandlerEvent::OutboundSubstreamRequest {
+                protocol: swarm::SubstreamProtocol::new(
+                    Upgrade {
+                        supported_protocols: vec![new_stream.protocol.clone()],
+                    },
+                    new_stream,
+                ),
+            });
         }
 
         Poll::Pending
@@ -94,7 +88,7 @@ impl ConnectionHandler for Handler {
 
     fn on_connection_event(
         &mut self,
-        event: ConnectionEvent<Self::InboundProtocol, Self::OutboundProtocol>,
+        event: ConnectionEvent<Self::InboundProtocol, Self::OutboundProtocol, (), NewStream>,
     ) {
         match event {
             ConnectionEvent::FullyNegotiatedInbound(FullyNegotiatedInbound {
@@ -105,35 +99,23 @@ impl ConnectionHandler for Handler {
             }
             ConnectionEvent::FullyNegotiatedOutbound(FullyNegotiatedOutbound {
                 protocol: (stream, actual_protocol),
-                info: (),
+                info: NewStream { protocol, sender },
             }) => {
-                let Some((expected_protocol, sender)) = self.pending_upgrade.take() else {
-                    debug_assert!(
-                        false,
-                        "Negotiated an outbound stream without a back channel"
-                    );
-                    return;
-                };
-                debug_assert_eq!(expected_protocol, actual_protocol);
+                debug_assert_eq!(protocol, actual_protocol);
 
                 let _ = sender.send(Ok(stream));
             }
-            ConnectionEvent::DialUpgradeError(DialUpgradeError { error, info: () }) => {
-                let Some((p, sender)) = self.pending_upgrade.take() else {
-                    debug_assert!(
-                        false,
-                        "Received a `DialUpgradeError` without a back channel"
-                    );
-                    return;
-                };
-
+            ConnectionEvent::DialUpgradeError(DialUpgradeError {
+                error,
+                info: NewStream { protocol, sender },
+            }) => {
                 let error = match error {
                     swarm::StreamUpgradeError::Timeout => {
                         OpenStreamError::Io(io::Error::from(io::ErrorKind::TimedOut))
                     }
                     swarm::StreamUpgradeError::Apply(v) => libp2p_core::util::unreachable(v),
                     swarm::StreamUpgradeError::NegotiationFailed => {
-                        OpenStreamError::UnsupportedProtocol(p)
+                        OpenStreamError::UnsupportedProtocol(protocol)
                     }
                     swarm::StreamUpgradeError::Io(io) => OpenStreamError::Io(io),
                 };
@@ -148,7 +130,62 @@ impl ConnectionHandler for Handler {
 /// Message from a [`Control`](crate::Control) to
 /// a [`ConnectionHandler`] to negotiate a new outbound stream.
 #[derive(Debug)]
-pub(crate) struct NewStream {
+pub struct NewStream {
     pub(crate) protocol: StreamProtocol,
     pub(crate) sender: oneshot::Sender<Result<Stream, OpenStreamError>>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn handler() -> (mpsc::Sender<NewStream>, Handler) {
+        let shared = Arc::new(Mutex::new(Shared::new(mpsc::channel(0).0)));
+        let (sender, receiver) = mpsc::channel(8);
+        (sender, Handler::new(PeerId::random(), shared, receiver))
+    }
+
+    fn asked() -> (
+        NewStream,
+        oneshot::Receiver<Result<Stream, OpenStreamError>>,
+    ) {
+        let (sender, waiting) = oneshot::channel();
+        let protocol = StreamProtocol::new("/test");
+        (NewStream { protocol, sender }, waiting)
+    }
+
+    fn requests(handler: &mut Handler) -> usize {
+        let mut cx = Context::from_waker(futures::task::noop_waker_ref());
+        let mut requests = 0;
+        while let Poll::Ready(event) = handler.poll(&mut cx) {
+            assert!(matches!(
+                event,
+                swarm::ConnectionHandlerEvent::OutboundSubstreamRequest { .. }
+            ));
+            requests += 1;
+        }
+        requests
+    }
+
+    #[test]
+    fn a_stream_does_not_wait_for_the_one_asked_for_before_it() {
+        let (mut sender, mut handler) = handler();
+        let waiting = [asked(), asked(), asked()].map(|(new_stream, waiting)| {
+            sender.try_send(new_stream).unwrap();
+            waiting
+        });
+        assert_eq!(requests(&mut handler), 3, "none has been negotiated yet");
+        drop(waiting);
+    }
+
+    #[test]
+    fn a_stream_nobody_waits_for_is_not_opened() {
+        let (mut sender, mut handler) = handler();
+        let (given_up, waiting) = asked();
+        drop(waiting);
+        sender.try_send(given_up).unwrap();
+        let (new_stream, _waiting) = asked();
+        sender.try_send(new_stream).unwrap();
+        assert_eq!(requests(&mut handler), 1);
+    }
 }

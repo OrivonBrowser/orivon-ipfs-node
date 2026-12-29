@@ -7,6 +7,9 @@
 //! one that was not, and all those that were not have no more together than one peer has.
 //!
 //! What waits holds what its stream's flow control let the peer send, and no more.
+//!
+//! It also knows when each peer last sent something, which says whether a peer that is late with one
+//! block is silent or busy sending others.
 
 use super::*;
 
@@ -15,6 +18,8 @@ const MAX_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 /// The most that one peer has: a Kubo server sends eight messages side by side, of about a
 /// block each.
 const MAX_PEER_BYTES: usize = MAX_MESSAGE_BYTES / 4;
+/// How long it is kept when a peer last sent something: longer than anyone waits for a silent one.
+const HEARD_KEPT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Default)]
 pub(crate) struct MessageRoom(Arc<std::sync::Mutex<State>>);
@@ -26,6 +31,8 @@ struct State {
     asked: HashMap<PeerId, usize>,
     taken: HashMap<u64, Part>,
     waiting: BTreeMap<u64, (Part, oneshot::Sender<()>)>,
+    /// When each peer last sent a byte of a message.
+    heard: HashMap<PeerId, Instant>,
 }
 
 struct Part {
@@ -64,6 +71,30 @@ impl MessageRoom {
         Asked(self.of(peer))
     }
 
+    fn heard_from(&self, peers: &[PeerId]) -> Option<Instant> {
+        let state = self.state();
+        peers
+            .iter()
+            .filter_map(|peer| state.heard.get(peer))
+            .max()
+            .copied()
+    }
+
+    /// Resolves once `peers` have sent nothing for `silence`, counted from the call at the earliest, and
+    /// after `at_most` whatever they send. A block a peer was asked for stands behind what it is sending,
+    /// so while it sends it is not late.
+    pub(crate) async fn quiet(&self, peers: &[PeerId], silence: Duration, at_most: Duration) {
+        let began = Instant::now();
+        loop {
+            let heard = self.heard_from(peers).unwrap_or(began);
+            let until = (heard.max(began) + silence).min(began + at_most);
+            if Instant::now() >= until {
+                return;
+            }
+            tokio::time::sleep_until(until.into()).await;
+        }
+    }
+
     pub(crate) fn of(&self, peer: PeerId) -> PeerRoom {
         PeerRoom {
             room: self.clone(),
@@ -73,6 +104,22 @@ impl MessageRoom {
 }
 
 impl PeerRoom {
+    /// `MessageRoom::quiet` for this one peer.
+    pub(crate) async fn quiet(&self, silence: Duration, at_most: Duration) {
+        self.room.quiet(&[self.peer], silence, at_most).await;
+    }
+
+    /// The peer has sent something now.
+    pub(crate) fn heard(&self) {
+        let now = Instant::now();
+        let mut state = self.room.state();
+        if state.heard.insert(self.peer, now).is_none() {
+            state
+                .heard
+                .retain(|_, at| now.duration_since(*at) < HEARD_KEPT);
+        }
+    }
+
     /// Room for a message of `bytes`, once it is its turn.
     pub(crate) async fn take(&self, bytes: usize) -> Taken {
         let (give, given) = oneshot::channel();

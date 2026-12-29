@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use cid::Cid;
-use futures::stream::{FuturesUnordered, StreamExt};
+use futures::stream::{FuturesUnordered, Stream, StreamExt};
 use ipld_core::ipld::Ipld;
 use libp2p_identity::{PeerId, PublicKey};
 use multihash::Multihash;
@@ -21,6 +21,9 @@ pub mod pieces;
 #[cfg(any(test, feature = "test-tls"))]
 pub mod test_tls;
 pub mod wasi_http;
+mod publish;
+
+pub use publish::{create_ipns_record, ipns_name_of, NewIpnsRecord};
 
 const DEFAULT_DELEGATED_ROUTER: &str = "https://delegated-ipfs.dev/routing/v1";
 const IPNS_RECORD_CONTENT_TYPE: &str = "application/vnd.ipfs.ipns-record";
@@ -30,6 +33,10 @@ const LIBP2P_KEY_CODEC: u64 = 0x72;
 const IDENTITY_HASH: u64 = 0x00;
 const DEFAULT_NAME_CACHE_TTL: Duration = Duration::from_secs(60);
 const DEFAULT_NAMESYS_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a lookup stays open for a newer record once one has verified, and never past
+/// `DEFAULT_NAMESYS_HTTP_TIMEOUT` from its start. A router behind a cache can answer first with an
+/// old record that is still validly signed, so the highest sequence received in this time wins.
+pub const IPNS_SETTLE_GRACE: Duration = Duration::from_millis(1_500);
 const DNS_TYPE_CNAME: u16 = 5;
 const DNS_TYPE_TXT: u16 = 16;
 const DNS_TYPE_A: u16 = 1;
@@ -47,6 +54,11 @@ type HttpClient = ();
 pub enum NamesysError {
     #[error("dnslink record not found for {0}")]
     NotFound(String),
+    /// The lookup did not complete: it timed out, reached no peer or had none to ask. It says
+    /// nothing about whether a record exists, which `NotFound` does (a lookup that finished
+    /// against peers and found none).
+    #[error("IPNS lookup did not complete: {0}")]
+    LookupIncomplete(String),
     #[error("invalid dnslink record: {0}")]
     InvalidDnslink(String),
     #[error("invalid IPNS name: {0}")]
@@ -62,7 +74,7 @@ pub enum NamesysError {
     Http(#[from] reqwest::Error),
     // reqwest has no WASI backend (its wasm client is browser fetch()-only,
     // architecture-gated on target_arch alone -- see the Cargo.toml comment).
-    // wasi_http (src/wasi_http.rs) replaces it for DNSLink/DoH and delegated
+    // wasi_http (src/wasi_http/) replaces it for DNSLink/DoH and delegated
     // IPNS resolution.
     #[cfg(target_os = "wasi")]
     #[error("http resolver: {0}")]
@@ -70,6 +82,25 @@ pub enum NamesysError {
 }
 
 pub type Result<T> = std::result::Result<T, NamesysError>;
+
+/// Where the record a lookup of an IPNS name answers came from: the network, a record this node
+/// keeps and puts again (`Kept`), or the highest record this node has seen of the name (`Seen`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordSource {
+    Network,
+    Kept,
+    Seen,
+}
+
+impl RecordSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Kept => "kept",
+            Self::Seen => "seen",
+        }
+    }
+}
 
 #[async_trait]
 pub trait DnsTxtResolver: Send + Sync {
@@ -88,6 +119,13 @@ pub trait DnsTxtResolver: Send + Sync {
 #[async_trait]
 pub trait IpnsResolver: Send + Sync {
     async fn resolve_ipns(&self, name: &str) -> Result<IpnsRecord>;
+
+    /// The record and where it came from. A resolver that reads the network alone says `Network`.
+    async fn resolve_ipns_sourced(&self, name: &str) -> Result<(IpnsRecord, RecordSource)> {
+        self.resolve_ipns(name)
+            .await
+            .map(|record| (record, RecordSource::Network))
+    }
 }
 
 #[async_trait]
@@ -97,6 +135,10 @@ where
 {
     async fn resolve_ipns(&self, name: &str) -> Result<IpnsRecord> {
         self.as_ref().resolve_ipns(name).await
+    }
+
+    async fn resolve_ipns_sourced(&self, name: &str) -> Result<(IpnsRecord, RecordSource)> {
+        self.as_ref().resolve_ipns_sourced(name).await
     }
 }
 
@@ -111,6 +153,14 @@ pub trait NameResolver: Send + Sync {
     /// (offline, DNSLink-only).
     async fn resolve_ipns_record(&self, name: &str) -> Result<Vec<u8>> {
         Err(NamesysError::NotFound(name.to_string()))
+    }
+
+    /// `resolve_ipns_record` and where the record came from. A resolver that does not say reads the
+    /// network.
+    async fn resolve_ipns_record_sourced(&self, name: &str) -> Result<(Vec<u8>, RecordSource)> {
+        self.resolve_ipns_record(name)
+            .await
+            .map(|bytes| (bytes, RecordSource::Network))
     }
 
     async fn resolve_name_with_ttl(&self, name: &str) -> Result<ResolvedName> {
@@ -213,6 +263,10 @@ where
 
     async fn resolve_ipns_record(&self, name: &str) -> Result<Vec<u8>> {
         self.inner.resolve_ipns_record(name).await
+    }
+
+    async fn resolve_ipns_record_sourced(&self, name: &str) -> Result<(Vec<u8>, RecordSource)> {
+        self.inner.resolve_ipns_record_sourced(name).await
     }
 }
 
@@ -551,34 +605,126 @@ impl IpnsResolver for DelegatedIpnsResolver {
                 .await;
         }
 
-        let mut queries = self
+        let started = tokio::time::Instant::now();
+        let queries = self
             .endpoints
             .iter()
-            .map(|endpoint| self.resolve_ipns_from_endpoint(endpoint, name))
+            .enumerate()
+            .map(|(index, endpoint)| async move {
+                (index, self.resolve_ipns_from_endpoint(endpoint, name).await)
+            })
             .collect::<FuturesUnordered<_>>();
-        let mut saw_not_found = false;
-        let mut first_error = None;
+        settle_highest(queries, started)
+            .await
+            .map_err(|failures| no_record_error(name, failures.into_iter().map(|(_, err)| err)))
+    }
+}
 
-        while let Some(result) = queries.next().await {
-            match result {
-                Ok(record) => return Ok(record),
-                Err(NamesysError::NotFound(_)) => saw_not_found = true,
-                Err(err) => {
-                    if first_error.is_none() {
-                        first_error = Some(err);
-                    }
+impl DelegatedIpnsResolver {
+    /// One resolver per endpoint, for a caller that settles their answers together with other
+    /// sources' (`HighestSequenceIpnsResolver`) instead of after the endpoints alone.
+    pub fn endpoint_resolvers(&self) -> Vec<DelegatedIpnsResolver> {
+        self.endpoints
+            .iter()
+            .map(|endpoint| DelegatedIpnsResolver {
+                endpoints: vec![endpoint.clone()],
+                client: self.client.clone(),
+            })
+            .collect()
+    }
+}
+
+/// The error for a lookup nobody answered: not found if any source said so, otherwise the first
+/// failure.
+fn no_record_error(name: &str, failures: impl Iterator<Item = NamesysError>) -> NamesysError {
+    let mut saw_not_found = false;
+    let mut first_error = None;
+    for err in failures {
+        match err {
+            NamesysError::NotFound(_) => saw_not_found = true,
+            err => {
+                if first_error.is_none() {
+                    first_error = Some(err);
                 }
             }
         }
+    }
+    if saw_not_found {
+        NamesysError::NotFound(name.to_string())
+    } else {
+        first_error.unwrap_or_else(|| NamesysError::NotFound(name.to_string()))
+    }
+}
 
-        if saw_not_found {
-            Err(NamesysError::NotFound(name.to_string()))
-        } else {
-            Err(first_error.unwrap_or_else(|| {
-                NamesysError::NotFound("no delegated IPNS endpoints configured".into())
-            }))
+/// Every failure of a lookup that returned no record, with the position of the source that gave it,
+/// in the order they arrived.
+type Failures = Vec<(usize, NamesysError)>;
+
+/// Waits for the first record out of `answers`, then for the rest until `IPNS_SETTLE_GRACE` has
+/// passed (cut at `DEFAULT_NAMESYS_HTTP_TIMEOUT` after `started`) or every source has answered, and
+/// returns the highest sequence received; of equal sequences the first to arrive stays. Each answer
+/// and the end are an `info` line with the milliseconds since `started` and the source's position
+/// in `answers`' numbering, never the name.
+async fn settle_highest<S>(
+    mut answers: S,
+    started: tokio::time::Instant,
+) -> std::result::Result<IpnsRecord, Failures>
+where
+    S: Stream<Item = (usize, Result<IpnsRecord>)> + Unpin,
+{
+    let mut best: Option<IpnsRecord> = None;
+    let mut failures = Failures::new();
+    let mut settle_by: Option<tokio::time::Instant> = None;
+    loop {
+        let next = match settle_by {
+            None => answers.next().await,
+            Some(by) => match tokio::time::timeout_at(by, answers.next()).await {
+                Ok(next) => next,
+                Err(_) => break,
+            },
+        };
+        let Some((index, answer)) = next else { break };
+        match answer {
+            Ok(record) => {
+                tracing::info!(
+                    phase = "ipns_source_record",
+                    source = index,
+                    sequence = record.sequence,
+                    ms = started.elapsed().as_millis() as u64,
+                    "a source answered with a record"
+                );
+                settle_by.get_or_insert_with(|| {
+                    (tokio::time::Instant::now() + IPNS_SETTLE_GRACE)
+                        .min(started + DEFAULT_NAMESYS_HTTP_TIMEOUT)
+                });
+                if best
+                    .as_ref()
+                    .is_none_or(|best| record.sequence > best.sequence)
+                {
+                    best = Some(record);
+                }
+            }
+            Err(err) => {
+                tracing::info!(
+                    phase = "ipns_source_none",
+                    source = index,
+                    not_found = matches!(err, NamesysError::NotFound(_)),
+                    ms = started.elapsed().as_millis() as u64,
+                    "a source answered with no record"
+                );
+                failures.push((index, err));
+            }
         }
     }
+    tracing::info!(
+        phase = "ipns_settled",
+        found = best.is_some(),
+        sequence = best.as_ref().map_or(0, |record| record.sequence),
+        without_record = failures.len(),
+        ms = started.elapsed().as_millis() as u64,
+        "the lookup of every source ended"
+    );
+    best.ok_or(failures)
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -638,6 +784,16 @@ where
         }
         self.ipns.resolve_ipns(name).await.map(|record| record.raw)
     }
+
+    async fn resolve_ipns_record_sourced(&self, name: &str) -> Result<(Vec<u8>, RecordSource)> {
+        if !is_ipns_name(name) {
+            return Err(NamesysError::InvalidIpnsName(name.to_string()));
+        }
+        self.ipns
+            .resolve_ipns_sourced(name)
+            .await
+            .map(|(record, source)| (record.raw, source))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -668,6 +824,49 @@ where
             Ok(record) => Ok(record),
             Err(_) => Err(primary_err),
         }
+    }
+}
+
+/// Asks every source at once and returns the highest sequence received, from the first valid record
+/// until `IPNS_SETTLE_GRACE` has passed or every source has answered. A source that is slow or fails
+/// costs nothing while another has answered.
+///
+/// The `routers` decide the error when no source has a record, as `DelegatedIpnsResolver` does:
+/// not found if any said so, otherwise the first failure. The `helpers` can only add a record: their
+/// failures are not reported, so a helper's "not found" never hides a router's failure.
+#[derive(Clone)]
+pub struct HighestSequenceIpnsResolver {
+    routers: Vec<Arc<dyn IpnsResolver>>,
+    helpers: Vec<Arc<dyn IpnsResolver>>,
+}
+
+impl HighestSequenceIpnsResolver {
+    pub fn new(routers: Vec<Arc<dyn IpnsResolver>>, helpers: Vec<Arc<dyn IpnsResolver>>) -> Self {
+        Self { routers, helpers }
+    }
+}
+
+#[async_trait]
+impl IpnsResolver for HighestSequenceIpnsResolver {
+    async fn resolve_ipns(&self, name: &str) -> Result<IpnsRecord> {
+        let started = tokio::time::Instant::now();
+        let queries = self
+            .routers
+            .iter()
+            .chain(&self.helpers)
+            .enumerate()
+            .map(|(index, source)| async move { (index, source.resolve_ipns(name).await) })
+            .collect::<FuturesUnordered<_>>();
+        let routers = self.routers.len();
+        settle_highest(queries, started).await.map_err(|failures| {
+            no_record_error(
+                name,
+                failures
+                    .into_iter()
+                    .filter(|(index, _)| *index < routers)
+                    .map(|(_, err)| err),
+            )
+        })
     }
 }
 
@@ -800,6 +999,15 @@ pub fn ipns_dht_record_key(name: &str) -> Result<Vec<u8>> {
     let mut key = b"/ipns/".to_vec();
     key.extend_from_slice(&ipns_name_as_cid(name)?.hash().to_bytes());
     Ok(key)
+}
+
+/// `name` as a gateway and a delegated router take it in a path: the libp2p-key CID in base36
+/// (`k51...` for Ed25519). One name has several spellings (that CID in another base, or the peer
+/// id), so a table of names is keyed by this one.
+pub fn canonical_ipns_name(name: &str) -> Result<String> {
+    ipns_name_as_cid(name)?
+        .to_string_of_base(cid::multibase::Base::Base36Lower)
+        .map_err(|err| NamesysError::InvalidIpnsName(err.to_string()))
 }
 
 fn ipns_name_as_cid(name: &str) -> Result<Cid> {
@@ -1399,6 +1607,58 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
+    /// An IPNS resolver that says where its record came from, as a node's own lookups do.
+    struct Sourced(RecordSource);
+
+    #[async_trait]
+    impl IpnsResolver for Sourced {
+        async fn resolve_ipns(&self, _name: &str) -> Result<IpnsRecord> {
+            Ok(IpnsRecord {
+                value: "/ipfs/bafkqaddwgevxmmraojswg33smq".to_string(),
+                sequence: 4,
+                validity: None,
+                ttl: 0,
+                raw: vec![4, 4],
+            })
+        }
+
+        async fn resolve_ipns_sourced(&self, name: &str) -> Result<(IpnsRecord, RecordSource)> {
+            self.resolve_ipns(name).await.map(|record| (record, self.0))
+        }
+    }
+
+    struct Unsourced;
+
+    #[async_trait]
+    impl IpnsResolver for Unsourced {
+        async fn resolve_ipns(&self, name: &str) -> Result<IpnsRecord> {
+            Sourced(RecordSource::Network).resolve_ipns(name).await
+        }
+    }
+
+    #[tokio::test]
+    async fn the_record_of_a_name_comes_with_where_it_came_from_and_a_resolver_that_does_not_say_read_the_network() {
+        let (name, _) = signed_record("/ipfs/bafkqaddwgevxmmraojswg33smq", FUTURE, true);
+        let dns = || StaticDnsTxtResolver { expected_name: "none", records: Vec::new() };
+        for source in [RecordSource::Network, RecordSource::Kept, RecordSource::Seen] {
+            let resolver = CachedNameResolver::new(DefaultNameResolver::new(dns(), Sourced(source)));
+            assert_eq!(
+                resolver.resolve_ipns_record_sourced(&name).await.unwrap(),
+                (vec![4, 4], source),
+                "the cache in front forwards it"
+            );
+        }
+        let resolver = DefaultNameResolver::new(dns(), Unsourced);
+        assert_eq!(
+            resolver.resolve_ipns_record_sourced(&name).await.unwrap(),
+            (vec![4, 4], RecordSource::Network)
+        );
+        assert!(matches!(
+            resolver.resolve_ipns_record_sourced("docs.example.test").await,
+            Err(NamesysError::InvalidIpnsName(_))
+        ));
+    }
+
     #[tokio::test]
     async fn default_name_resolver_refuses_the_record_of_a_domain_name() {
         let resolver = DefaultNameResolver::new(
@@ -1516,6 +1776,19 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_name_has_one_canonical_form_whichever_way_it_is_written() {
+        let keypair = Keypair::generate_ed25519();
+        let peer = keypair.public().to_peer_id();
+        let base36 = ipns_name_of(&keypair.public());
+        let base32 = ipns_name_as_cid(&base36).unwrap().to_string();
+        assert_ne!(base32, base36);
+        for spelling in [peer.to_string(), base36.clone(), base32] {
+            assert_eq!(canonical_ipns_name(&spelling).unwrap(), base36);
+        }
+        assert!(canonical_ipns_name("not a name").is_err());
+    }
+
     fn signed_record(value: &str, validity: &str, include_legacy: bool) -> (String, Vec<u8>) {
         signed_record_inner(value, value, validity, include_legacy)
     }
@@ -1579,6 +1852,16 @@ mod tests {
         body: Vec<u8>,
         hits: Arc<AtomicUsize>,
     ) -> String {
+        start_delayed_delegated_ipns_server(status, content_type, body, hits, Duration::ZERO)
+    }
+
+    fn start_delayed_delegated_ipns_server(
+        status: &'static str,
+        content_type: Option<&'static str>,
+        body: Vec<u8>,
+        hits: Arc<AtomicUsize>,
+        delay: Duration,
+    ) -> String {
         let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         std::thread::spawn(move || {
@@ -1586,6 +1869,7 @@ mod tests {
             let mut request = [0u8; 4096];
             let _ = stream.read(&mut request);
             hits.fetch_add(1, Ordering::SeqCst);
+            std::thread::sleep(delay);
             let content_type_header = content_type
                 .map(|content_type| format!("Content-Type: {content_type}\r\n"))
                 .unwrap_or_default();
@@ -1656,5 +1940,228 @@ mod tests {
                 .clone()
                 .ok_or_else(|| NamesysError::NotFound("static".into()))
         }
+    }
+
+    const STALE_VALUE: &str = "/ipfs/bafkqaddwgevxmmraojswg33smq";
+
+    enum Scripted {
+        Record(IpnsRecord),
+        NotFound,
+        Failed,
+        Never,
+    }
+
+    /// A source that gives its answer `after` it is asked.
+    struct ScriptedIpnsResolver {
+        after: Duration,
+        answer: Scripted,
+    }
+
+    fn scripted(after_ms: u64, answer: Scripted) -> Arc<dyn IpnsResolver> {
+        Arc::new(ScriptedIpnsResolver {
+            after: Duration::from_millis(after_ms),
+            answer,
+        })
+    }
+
+    fn at_sequence(sequence: u64) -> Scripted {
+        Scripted::Record(IpnsRecord {
+            value: STALE_VALUE.to_string(),
+            sequence,
+            validity: None,
+            ttl: 0,
+            raw: Vec::new(),
+        })
+    }
+
+    #[async_trait]
+    impl IpnsResolver for ScriptedIpnsResolver {
+        async fn resolve_ipns(&self, name: &str) -> Result<IpnsRecord> {
+            tokio::time::sleep(self.after).await;
+            match &self.answer {
+                Scripted::Record(record) => Ok(record.clone()),
+                Scripted::NotFound => Err(NamesysError::NotFound(name.to_string())),
+                Scripted::Failed => Err(NamesysError::InvalidIpnsRecord("scripted".into())),
+                Scripted::Never => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Resolves through `routers` and `helpers`, and says how long it took by the paused clock.
+    async fn settled(
+        routers: Vec<Arc<dyn IpnsResolver>>,
+        helpers: Vec<Arc<dyn IpnsResolver>>,
+    ) -> (Result<IpnsRecord>, Duration) {
+        let resolver = HighestSequenceIpnsResolver::new(routers, helpers);
+        let started = tokio::time::Instant::now();
+        let result = resolver.resolve_ipns("k51scripted").await;
+        (result, started.elapsed())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_record_within_the_grace_beats_the_stale_one_that_came_first() {
+        let (result, took) = settled(
+            vec![scripted(100, at_sequence(1)), scripted(600, at_sequence(3))],
+            vec![],
+        )
+        .await;
+
+        assert_eq!(result.unwrap().sequence, 3);
+        assert_eq!(
+            took,
+            Duration::from_millis(600),
+            "ends once every source has answered"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_helper_that_answers_within_the_grace_can_win() {
+        let (result, _) = settled(
+            vec![scripted(50, at_sequence(1))],
+            vec![scripted(900, at_sequence(5))],
+        )
+        .await;
+
+        assert_eq!(result.unwrap().sequence, 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_answer_returns_once_the_grace_ends() {
+        let (result, took) = settled(
+            vec![scripted(100, at_sequence(2)), scripted(0, Scripted::Never)],
+            vec![],
+        )
+        .await;
+
+        assert_eq!(result.unwrap().sequence, 2);
+        assert_eq!(took, Duration::from_millis(100) + IPNS_SETTLE_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_newer_record_after_the_grace_does_not_delay_the_answer() {
+        let late = 100 + IPNS_SETTLE_GRACE.as_millis() as u64 + 500;
+        let (result, took) = settled(
+            vec![
+                scripted(100, at_sequence(1)),
+                scripted(late, at_sequence(9)),
+            ],
+            vec![],
+        )
+        .await;
+
+        assert_eq!(result.unwrap().sequence, 1);
+        assert_eq!(took, Duration::from_millis(100) + IPNS_SETTLE_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_grace_never_runs_past_the_timeout() {
+        let near_the_end = DEFAULT_NAMESYS_HTTP_TIMEOUT.as_millis() as u64 - 200;
+        let (result, took) = settled(
+            vec![
+                scripted(near_the_end, at_sequence(4)),
+                scripted(0, Scripted::Never),
+            ],
+            vec![],
+        )
+        .await;
+
+        assert_eq!(result.unwrap().sequence, 4);
+        assert_eq!(took, DEFAULT_NAMESYS_HTTP_TIMEOUT);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_first_of_equal_sequences_stays() {
+        let first = IpnsRecord {
+            value: "/ipfs/first".to_string(),
+            sequence: 2,
+            validity: None,
+            ttl: 0,
+            raw: Vec::new(),
+        };
+        let (result, _) = settled(
+            vec![
+                scripted(10, Scripted::Record(first)),
+                scripted(20, at_sequence(2)),
+            ],
+            vec![],
+        )
+        .await;
+
+        assert_eq!(result.unwrap().value, "/ipfs/first");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failing_helper_does_not_hide_a_record_or_delay_it() {
+        let (result, took) = settled(
+            vec![scripted(100, at_sequence(4))],
+            vec![scripted(0, Scripted::Failed)],
+        )
+        .await;
+
+        assert_eq!(result.unwrap().sequence, 4);
+        assert_eq!(took, Duration::from_millis(100));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn when_every_source_fails_the_routers_decide_the_error() {
+        // A router failure that is not "not found" is kept, whatever the helpers say.
+        let (result, _) = settled(
+            vec![scripted(10, Scripted::Failed)],
+            vec![scripted(0, Scripted::NotFound)],
+        )
+        .await;
+        assert!(
+            matches!(result, Err(NamesysError::InvalidIpnsRecord(_))),
+            "{result:?}"
+        );
+
+        // Any router saying "not found" makes the answer "not found", as the delegated resolver did.
+        let (result, _) = settled(
+            vec![
+                scripted(10, Scripted::Failed),
+                scripted(20, Scripted::NotFound),
+            ],
+            vec![],
+        )
+        .await;
+        assert!(matches!(result, Err(NamesysError::NotFound(name)) if name == "k51scripted"));
+    }
+
+    #[tokio::test]
+    async fn the_delegated_resolver_waits_for_a_newer_record_from_another_endpoint() {
+        let keypair = Keypair::generate_ed25519();
+        let name = ipns_name_of(&keypair.public());
+        let record = |sequence| {
+            create_ipns_record(
+                &keypair,
+                &NewIpnsRecord {
+                    value: STALE_VALUE.to_string(),
+                    sequence,
+                    valid_until: OffsetDateTime::now_utc() + time::Duration::hours(1),
+                    ttl: Duration::from_secs(60),
+                },
+            )
+            .unwrap()
+        };
+        let stale = start_delegated_ipns_server(
+            "200 OK",
+            Some(IPNS_RECORD_CONTENT_TYPE),
+            record(1),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let fresh = start_delayed_delegated_ipns_server(
+            "200 OK",
+            Some(IPNS_RECORD_CONTENT_TYPE),
+            record(2),
+            Arc::new(AtomicUsize::new(0)),
+            Duration::from_millis(300),
+        );
+
+        let resolved = DelegatedIpnsResolver::with_endpoints([stale, fresh])
+            .resolve_ipns(&name)
+            .await
+            .unwrap();
+
+        assert_eq!(resolved.sequence, 2);
     }
 }

@@ -188,6 +188,22 @@ fn a_build_without_websocket_lacks_only_what_needs_one() {
     }
 }
 
+#[test]
+fn no_build_has_a_transport_for_an_http_servers_address() {
+    for addr in [
+        "/dns4/example.com/tcp/443/https",
+        "/ip4/127.0.0.1/tcp/443/https",
+        "/dns4/example.com/tcp/443/tls/http",
+        "/dns4/example.com/tcp/443/tls/sni/example.com/http",
+        "/dns4/example.com/tcp/443/tls",
+        "/ip4/127.0.0.1/tcp/80/http",
+    ] {
+        for transports in [Transports::TCP_ONLY, Transports::BUILD] {
+            assert!(transports.lacks(&addr.parse().unwrap()), "{addr}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_server_named_beside_peers_it_cannot_dial_is_used_at_once() {
     let (first, _first) = serve(

@@ -141,11 +141,16 @@ impl Relay {
 }
 
 pub async fn start_relay() -> Relay {
+    start_relay_holding(64).await
+}
+
+/// A relay that accepts `max_reservations` reservations and refuses the rest.
+pub async fn start_relay_holding(max_reservations: usize) -> Relay {
     let mut swarm = tcp_swarm(|key| RelayServer {
         relay: relay::Behaviour::new(
             key.public().to_peer_id(),
             relay::Config {
-                max_reservations: 64,
+                max_reservations,
                 max_reservations_per_peer: 8,
                 reservation_duration: Duration::from_secs(60 * 60),
                 reservation_rate_limiters: Vec::new(),

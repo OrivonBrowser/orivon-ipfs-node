@@ -7,6 +7,9 @@ use std::io::Cursor;
 use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
 
+mod builder;
+pub use builder::{block_links, build_file, DEFAULT_CHUNK_SIZE, DEFAULT_MAX_LINKS};
+
 pub const DEFAULT_UNIXFS_METADATA_CACHE_CAPACITY: usize = 256;
 
 const HAMT_MURMUR3_X64_64: u64 = 0x22;

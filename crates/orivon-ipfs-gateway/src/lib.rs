@@ -1,21 +1,32 @@
+pub mod flusher;
 pub mod serve_api;
+pub mod serve_conn;
+mod orivon;
+pub mod publish;
+pub mod seen;
+pub mod truth;
+#[cfg(test)]
+mod gated_provider;
+#[cfg(test)]
+mod orivon_tests;
 
 use axum::body::Body;
-use axum::extract::{Path, RawQuery, State};
+use axum::extract::{DefaultBodyLimit, Path, RawQuery, State};
 use axum::http::header::{
     ACCEPT, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
     RANGE, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use bytes::Bytes;
 use cid::Cid;
 use orivon_ipfs_core::{parse_cid, verify_block, BlockProvider, CoreError};
-use orivon_ipfs_namesys::{NameResolver, NamesysError, ResolvedName};
+use orivon_ipfs_namesys::{NameResolver, NamesysError, RecordSource, ResolvedName};
 use orivon_ipfs_retrieval::{
-    with_retrieval_request_context, FetchingBlockProvider, RetrievalError, RetrievalRequestContext,
+    with_retrieval_request_context, FetchFailureKind, FetchingBlockProvider, RetrievalError,
+    RetrievalRequestContext,
 };
 use orivon_ipfs_store::{BlockPartition, SqliteBlockStore};
 use orivon_ipfs_unixfs::{
@@ -33,9 +44,36 @@ use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tracing::Instrument;
 
-pub const DEFAULT_GATEWAY_MAX_CONCURRENT_REQUESTS: usize = 8;
-pub const DEFAULT_GATEWAY_REQUEST_QUEUE_TIMEOUT_MS: u64 = 2_000;
-pub const DEFAULT_GATEWAY_REQUEST_QUEUE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How many requests the gateway works on at once (`--max-concurrent-requests`; Orivon's browser
+/// passes its own figure, above what it keeps in flight). The default is twice the 16 requests to
+/// providers the node keeps in flight. A request past it waits its turn
+/// (`DEFAULT_GATEWAY_REQUEST_QUEUE_TIMEOUT`) instead of being refused: a refusal reaches a page as
+/// a failed read, a wait as a slower one. A block read under a place holds one block at most while
+/// it is fetched (`DEFAULT_MAX_BLOCK_SIZE`, 2 MiB), so the places bound the blocks being fetched at
+/// 64 MiB at worst. They do not bound what a kept connection holds: its write buffer keeps the size of
+/// the largest piece of a body it wrote (`serve_conn`), up to 2 MiB, so the 48 connections the browser
+/// keeps hold up to 96 MiB more.
+pub const DEFAULT_GATEWAY_MAX_CONCURRENT_REQUESTS: usize = 32;
+/// How long a request waits for a place before it answers 503 `gateway busy` with a `Retry-After`
+/// (`--request-queue-timeout-ms`). 30 s is as long as the browser itself waits for a block: a
+/// shorter wait refuses a request the browser would have been still waiting for.
+pub const DEFAULT_GATEWAY_REQUEST_QUEUE_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_GATEWAY_REQUEST_QUEUE_TIMEOUT: Duration =
+    Duration::from_millis(DEFAULT_GATEWAY_REQUEST_QUEUE_TIMEOUT_MS);
+/// What one partition's pins may hold.
+pub const DEFAULT_GATEWAY_PIN_CAP_BYTES: u64 = 128 * 1024 * 1024;
+/// The block store's size when `--store-cap-bytes` is not given; pins may hold
+/// at most half of it (see `orivon::pin_budget`).
+pub const DEFAULT_GATEWAY_STORE_CAP_BYTES: u64 = 256 * 1024 * 1024;
+/// How long one pin may take before it answers 504.
+pub const DEFAULT_GATEWAY_PIN_TIMEOUT: Duration = Duration::from_secs(600);
+/// How long a pin may go without one more block arriving before it answers: under the 60 s a page
+/// waits for a pin, so the node answers and frees its turn first.
+pub const DEFAULT_GATEWAY_PIN_STALL_WINDOW: Duration = Duration::from_secs(30);
+/// The largest body `POST /orivon/add` takes.
+pub const DEFAULT_GATEWAY_ADD_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+const X_ORIVON_NODE_FEATURES: &str = "x-orivon-node-features";
+const ORIVON_NODE_FEATURES: &str = "add,pin,car";
 const GATEWAY_STREAM_CHUNK_SIZE: u64 = 64 * 1024;
 const GATEWAY_SMALL_BODY_CACHE_MAX_ENTRY_BYTES: usize = GATEWAY_STREAM_CHUNK_SIZE as usize;
 pub const DEFAULT_GATEWAY_SMALL_BODY_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -58,6 +96,9 @@ const CACHE_CONTROL_IPFS_FILE: &str = "public, max-age=31536000, immutable";
 const CACHE_CONTROL_IPNS_FILE: &str = "no-cache";
 const CONTENT_TYPE_IPLD_RAW: &str = "application/vnd.ipld.raw";
 const CONTENT_TYPE_IPNS_RECORD: &str = "application/vnd.ipfs.ipns-record";
+/// Says where the record of a `?format=ipns-record` answer came from: `network`, `kept` (a record
+/// this node keeps and puts again) or `seen` (the highest record this node has read of the name).
+pub const IPNS_RECORD_SOURCE: &str = "x-orivon-ipns-record-source";
 static NEXT_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
 const DEFAULT_PERSISTENT_NAME_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
 
@@ -199,6 +240,11 @@ pub struct GatewayConfig {
     raw_link_tsize_fast_headers: bool,
     stream_small_bodies: bool,
     trustless_only: bool,
+    pin_cap_bytes: u64,
+    pin_timeout: Duration,
+    pin_stall_window: Duration,
+    add_max_body_bytes: usize,
+    keep: bool,
 }
 
 impl GatewayConfig {
@@ -214,6 +260,11 @@ impl GatewayConfig {
             raw_link_tsize_fast_headers: false,
             stream_small_bodies: false,
             trustless_only: false,
+            pin_cap_bytes: DEFAULT_GATEWAY_PIN_CAP_BYTES,
+            pin_timeout: DEFAULT_GATEWAY_PIN_TIMEOUT,
+            pin_stall_window: DEFAULT_GATEWAY_PIN_STALL_WINDOW,
+            add_max_body_bytes: DEFAULT_GATEWAY_ADD_MAX_BODY_BYTES,
+            keep: false,
         }
     }
 
@@ -300,12 +351,79 @@ impl GatewayConfig {
         self.trustless_only
     }
 
+    pub fn pin_cap_bytes(&self) -> u64 {
+        self.pin_cap_bytes
+    }
+
+    /// The most bytes one partition's pins may hold; a pin that would pass it
+    /// answers 507.
+    pub fn with_pin_cap_bytes(mut self, bytes: u64) -> Self {
+        self.pin_cap_bytes = bytes;
+        self
+    }
+
+    pub fn pin_timeout(&self) -> Duration {
+        self.pin_timeout
+    }
+
+    /// The longest one `POST /orivon/pin/<cid>` may take; past it the pin
+    /// answers 504 and keeps the blocks it fetched as cache.
+    pub fn with_pin_timeout(mut self, timeout: Duration) -> Self {
+        self.pin_timeout = timeout;
+        self
+    }
+
+    pub fn pin_stall_window(&self) -> Duration {
+        self.pin_stall_window
+    }
+
+    /// How long a pin may go without one more block landing; past it the pin
+    /// answers 504 with how many blocks it fetched and the block it waits for,
+    /// or 404 when none arrived, and frees the pin turn.
+    pub fn with_pin_stall_window(mut self, window: Duration) -> Self {
+        self.pin_stall_window = window;
+        self
+    }
+
+    pub fn add_max_body_bytes(&self) -> usize {
+        self.add_max_body_bytes
+    }
+
+    /// The largest CAR `POST /orivon/import` takes: the pin cap and half of it
+    /// again for the CIDs and lengths a CAR carries beside its blocks. A DAG
+    /// over the cap is refused 507 whatever its framing, so this only bounds
+    /// what the node reads before it can say so.
+    pub fn import_max_body_bytes(&self) -> usize {
+        let cap = usize::try_from(self.pin_cap_bytes).unwrap_or(usize::MAX);
+        cap.saturating_add(cap / 2)
+    }
+
+    /// The largest body `POST /orivon/add` takes; a larger one answers 413.
+    pub fn with_add_max_body_bytes(mut self, bytes: usize) -> Self {
+        self.add_max_body_bytes = bytes;
+        self
+    }
+
     /// Answer only `/health` and the trustless raw block and IPNS record
     /// requests; the rendered `/ipfs/...` and `/ipns/...` pages answer 404.
     /// The rendered pages read and write the one shared block store, which a
     /// node used by partitioned callers must not offer.
     pub fn with_trustless_only(mut self, enabled: bool) -> Self {
         self.trustless_only = enabled;
+        self
+    }
+
+    pub fn keep(&self) -> bool {
+        self.keep
+    }
+
+    /// Mount the routes that write into this node's store (`POST /orivon/add`,
+    /// `POST` and `DELETE /orivon/pin/<cid>`, `GET /orivon/pins`, `POST
+    /// /orivon/import`) and name `add,pin,car` at `/health`. Without it a
+    /// request to those routes answers the router's 404 and `/health` names
+    /// no features.
+    pub fn with_keep(mut self, enabled: bool) -> Self {
+        self.keep = enabled;
         self
     }
 }
@@ -521,6 +639,12 @@ pub struct GatewayState {
     raw_link_tsize_fast_headers: bool,
     stream_small_bodies: bool,
     trustless_only: bool,
+    pin_cap_bytes: u64,
+    pin_timeout: Duration,
+    pin_stall_window: Duration,
+    /// One pin at a time, so the pin budget is checked against a total no
+    /// other pin is growing.
+    pin_limiter: Arc<Semaphore>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -588,6 +712,10 @@ impl GatewayState {
             raw_link_tsize_fast_headers: config.raw_link_tsize_fast_headers(),
             stream_small_bodies: config.stream_small_bodies(),
             trustless_only: config.trustless_only(),
+            pin_cap_bytes: config.pin_cap_bytes(),
+            pin_timeout: config.pin_timeout(),
+            pin_stall_window: config.pin_stall_window(),
+            pin_limiter: Arc::new(Semaphore::new(1)),
         }
     }
 }
@@ -748,15 +876,36 @@ pub fn router_with_provider_and_name_resolver_config(
     name_resolver: Arc<dyn NameResolver>,
     config: GatewayConfig,
 ) -> Router {
-    Router::new()
-        .route("/health", get(health))
+    let router = Router::new()
+        .route(
+            "/health",
+            if config.keep() { get(health_keeping) } else { get(health) },
+        )
         .route("/ipfs/{*path}", get(ipfs_get))
-        .route("/ipns/{*path}", get(ipns_get))
-        .with_state(GatewayState::with_provider_and_name_resolver_config(
-            provider,
-            name_resolver,
-            config,
-        ))
+        .route("/ipns/{*path}", get(ipns_get));
+    let router = if config.keep() {
+        router
+            .route(
+                "/orivon/add",
+                post(orivon::add).layer(DefaultBodyLimit::max(config.add_max_body_bytes())),
+            )
+            .route(
+                "/orivon/pin/{cid}",
+                post(orivon::pin).delete(orivon::unpin),
+            )
+            .route("/orivon/pins", get(orivon::pins))
+            .route(
+                "/orivon/import",
+                post(orivon::import).layer(DefaultBodyLimit::max(config.import_max_body_bytes())),
+            )
+    } else {
+        router
+    };
+    router.with_state(GatewayState::with_provider_and_name_resolver_config(
+        provider,
+        name_resolver,
+        config,
+    ))
 }
 
 #[derive(Debug, Clone)]
@@ -848,6 +997,13 @@ where
     async fn resolve_ipns_record(&self, name: &str) -> orivon_ipfs_namesys::Result<Vec<u8>> {
         self.inner.resolve_ipns_record(name).await
     }
+
+    async fn resolve_ipns_record_sourced(
+        &self,
+        name: &str,
+    ) -> orivon_ipfs_namesys::Result<(Vec<u8>, RecordSource)> {
+        self.inner.resolve_ipns_record_sourced(name).await
+    }
 }
 
 fn is_cacheable_name_target(value: &str) -> bool {
@@ -880,7 +1036,7 @@ pub async fn serve_with_provider_config(
 ) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
-    axum::serve(listener, router_with_provider_config(provider, config)).await?;
+    serve_conn::serve_connections(listener, router_with_provider_config(provider, config)).await?;
     Ok(bound)
 }
 
@@ -892,7 +1048,7 @@ pub async fn serve_with_provider_and_name_resolver_config(
 ) -> std::io::Result<SocketAddr> {
     let listener = TcpListener::bind(addr).await?;
     let bound = listener.local_addr()?;
-    axum::serve(
+    serve_conn::serve_connections(
         listener,
         router_with_provider_and_name_resolver_config(provider, name_resolver, config),
     )
@@ -900,18 +1056,27 @@ pub async fn serve_with_provider_and_name_resolver_config(
     Ok(bound)
 }
 
-/// Says which extra roots are in use and how many connections were refused for their certificate.
-async fn health() -> ([(&'static str, String); 3], &'static str) {
+/// Which extra roots are in use, and how many connections were refused for their certificate.
+fn roots_headers() -> [(&'static str, String); 3] {
     let roots = orivon_ipfs_namesys::extra_roots::loaded();
-    let headers = [
+    [
         ("x-orivon-node-extra-roots", roots.used.to_string()),
         ("x-orivon-node-extra-roots-skipped", roots.skipped.to_string()),
         (
             "x-orivon-node-certificate-refusals",
             orivon_ipfs_namesys::extra_roots::refusals().to_string(),
         ),
-    ];
-    (headers, "ok\n")
+    ]
+}
+
+async fn health() -> impl IntoResponse {
+    (roots_headers(), "ok\n")
+}
+
+/// `health` of a node started with `--keep`, which names the routes that write into its store.
+async fn health_keeping() -> impl IntoResponse {
+    let features = [(X_ORIVON_NODE_FEATURES, ORIVON_NODE_FEATURES)];
+    (features, roots_headers(), "ok\n")
 }
 
 async fn ipfs_get(
@@ -974,6 +1139,8 @@ async fn handle_gateway_core_request(state: GatewayState, request: GatewayCoreRe
 
     async move {
         let request_started = Instant::now();
+        // The wait for a place counts: the caller's own wait began before it.
+        let answer_by = tokio::time::Instant::now() + RAW_BLOCK_ANSWER_WITHIN;
         tracing::info!(phase = "request_start", request_id, path = %request_path);
 
         let Some(_permit) = acquire_gateway_request_permit(
@@ -1035,6 +1202,7 @@ async fn handle_gateway_core_request(state: GatewayState, request: GatewayCoreRe
                             partition,
                             &request.path,
                             request_headers.if_none_match,
+                            answer_by,
                         )
                         .await
                     }
@@ -2662,6 +2830,10 @@ fn trustless_format(
 /// The request header that names the partition a block may be kept for.
 const X_ORIVON_PARTITION: &str = "x-orivon-partition";
 
+/// The request header that names the scope an IPNS key belongs to. It is the host's own, stable
+/// where the partition is not, and has the same format as a partition key.
+const X_ORIVON_KEYS: &str = "x-orivon-keys";
+
 /// Without the header nothing is read from or kept in the block store; with
 /// it, blocks are read and kept for that opaque key alone. A malformed value
 /// is a 400, never a fallback to another partition.
@@ -2691,6 +2863,7 @@ async fn serve_raw_block(
     partition: BlockPartition,
     path: &str,
     if_none_match: Option<&HeaderValue>,
+    answer_by: tokio::time::Instant,
 ) -> Result<Response, GatewayError> {
     let (cid, rest) = split_ipfs_path(path)?;
     if !rest.is_empty() {
@@ -2702,7 +2875,7 @@ async fn serve_raw_block(
     if if_none_match_matches(if_none_match, &etag) {
         return not_modified_response(&etag, FileCachePolicy::ImmutableIpfs);
     }
-    let data = fetch_raw_block(provider.as_ref(), partition, &cid).await?;
+    let data = fetch_raw_block(provider.as_ref(), partition, &cid, answer_by).await?;
     verify_block(&cid, &data)
         .map_err(|err| GatewayError::BadGateway(format!("block failed verification: {err}")))?;
     let mut response = trustless_response(CONTENT_TYPE_IPLD_RAW, data);
@@ -2710,23 +2883,26 @@ async fn serve_raw_block(
     Ok(response)
 }
 
-/// The longest a raw block's request goes without an answer: a caller that
-/// stops waiting at 45 s would learn nothing.
-const RAW_BLOCK_ANSWER_WITHIN: std::time::Duration = std::time::Duration::from_secs(35);
+/// The longest a raw block's request goes without an answer, the wait for a
+/// place among the requests included: a caller that stops waiting at 45 s
+/// would learn nothing.
+const RAW_BLOCK_ANSWER_WITHIN: Duration = Duration::from_secs(35);
 
 /// The bytes of one block. Through a `FetchingBlockProvider` the fetch is
 /// verified against the CID before it is stored, and its failures keep their
-/// type; any other provider answers from what it holds.
+/// type; any other provider answers from what it holds. A block that is not
+/// here by `answer_by` is one to ask for again.
 async fn fetch_raw_block(
     provider: &dyn BlockProvider,
     partition: BlockPartition,
     cid: &Cid,
+    answer_by: tokio::time::Instant,
 ) -> Result<Vec<u8>, GatewayError> {
     if let Some(fetching) = provider.as_any().downcast_ref::<FetchingBlockProvider>() {
         let fetching = fetching.scoped(partition);
         // Answering ends the wait and not the transfer, which the next ask of
         // this block joins.
-        return tokio::time::timeout(RAW_BLOCK_ANSWER_WITHIN, fetching.fetch_verified_block(cid))
+        return tokio::time::timeout_at(answer_by, fetching.fetch_verified_block(cid))
             .await
             .map_err(|_| GatewayError::StillFetching)?
             .map(|block| block.into_parts().1)
@@ -2753,22 +2929,27 @@ async fn fetch_raw_block(
     }
 }
 
-/// A fetch that was coalesced with another request for the same block reports
-/// its failure as text only, so the answer is read from the message as well
-/// as from the variant.
+/// A fetch that was coalesced with another request for the same block carries
+/// the leader's failure as its class and text; the answer is read from the
+/// class, and from the message for failures that name a provider outcome only
+/// there.
 fn raw_block_fetch_error(err: RetrievalError) -> GatewayError {
+    if let RetrievalError::Core(CoreError::UnsupportedHash(code)) = &err {
+        return GatewayError::BadRequest(format!(
+            "this node reads blocks hashed with sha2-256 only, and this block is hashed with multihash code {code:#x}: it cannot tell its bytes from forged ones"
+        ));
+    }
     let message = err.to_string();
     let lowered = message.to_ascii_lowercase();
+    let kind = err.kind();
     if lowered.contains("the provider lookup did not finish") {
         GatewayError::LookupUnfinished(short_detail(&message))
-    } else if matches!(
-        err,
-        RetrievalError::NoHttpProviders | RetrievalError::NoBitswapProviders
-    ) || lowered.contains("no http-capable providers found")
+    } else if kind == FetchFailureKind::NoProvider
+        || lowered.contains("no http-capable providers found")
         || lowered.contains("no bitswap-capable providers found")
     {
         GatewayError::NotFound("no provider has this block".into())
-    } else if matches!(err, RetrievalError::BitswapTimeout) || message_mentions_timeout(&message) {
+    } else if kind == FetchFailureKind::Timeout || message_mentions_timeout(&message) {
         GatewayError::GatewayTimeout(format!("retrieval timeout: {}", short_detail(&message)))
     } else {
         GatewayError::BadGateway(format!("block fetch failed: {}", short_detail(&message)))
@@ -2796,12 +2977,15 @@ async fn serve_ipns_record(
             "an IPNS record is addressed by the name alone".into(),
         ));
     }
-    match name_resolver.resolve_ipns_record(name).await {
-        Ok(bytes) => {
+    match name_resolver.resolve_ipns_record_sourced(name).await {
+        Ok((bytes, source)) => {
             let mut response = trustless_response(CONTENT_TYPE_IPNS_RECORD, bytes);
-            response
-                .headers_mut()
-                .insert(CACHE_CONTROL, HeaderValue::from_static(CACHE_CONTROL_IPNS_FILE));
+            let headers = response.headers_mut();
+            headers.insert(CACHE_CONTROL, HeaderValue::from_static(CACHE_CONTROL_IPNS_FILE));
+            headers.insert(
+                HeaderName::from_static(IPNS_RECORD_SOURCE),
+                HeaderValue::from_static(source.as_str()),
+            );
             Ok(response)
         }
         Err(NamesysError::NotFound(_)) | Err(NamesysError::ExpiredIpnsRecord) => {
@@ -2809,6 +2993,11 @@ async fn serve_ipns_record(
         }
         Err(NamesysError::InvalidIpnsName(_)) => Err(GatewayError::BadRequest(format!(
             "{name} is not an IPNS key"
+        ))),
+        // 404 above means a lookup finished and found no record; this one did not finish.
+        Err(NamesysError::LookupIncomplete(detail)) => Err(GatewayError::GatewayTimeout(format!(
+            "IPNS lookup did not complete: {}",
+            short_detail(&detail)
         ))),
         Err(err) if message_mentions_timeout(&err.to_string()) => {
             Err(GatewayError::GatewayTimeout(format!(
@@ -2905,10 +3094,16 @@ async fn serve_ipns_path(
                     elapsed_ms = resolve_started.elapsed().as_millis(),
                     ok = false
                 );
-                return Err(if matches!(err, NamesysError::NotFound(_)) {
-                    GatewayError::NotFound(format!("name not found: {name}"))
-                } else {
-                    GatewayError::BadGateway(format!("ipns/dnslink resolution failed: {err}"))
+                return Err(match err {
+                    NamesysError::NotFound(_) => {
+                        GatewayError::NotFound(format!("name not found: {name}"))
+                    }
+                    NamesysError::LookupIncomplete(detail) => GatewayError::GatewayTimeout(
+                        format!("ipns lookup did not complete: {}", short_detail(&detail)),
+                    ),
+                    err => GatewayError::BadGateway(format!(
+                        "ipns/dnslink resolution failed: {err}"
+                    )),
                 });
             }
         };
@@ -3749,6 +3944,9 @@ enum GatewayError {
     Unixfs(UnixfsError),
     RangeNotSatisfiable,
     Busy,
+    PinBusy,
+    InsufficientStorage(String),
+    Unavailable(String),
     BadGateway(String),
     GatewayTimeout(String),
     LookupUnfinished(String),
@@ -3802,6 +4000,27 @@ fn gateway_error(err: GatewayError) -> Response {
             "gateway busy".into(),
             Some("gateway_busy"),
             Some("1"),
+        ),
+        GatewayError::PinBusy => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too Many Requests",
+            "another pin is running; retry when it ends".into(),
+            None,
+            Some("5"),
+        ),
+        GatewayError::InsufficientStorage(msg) => (
+            StatusCode::INSUFFICIENT_STORAGE,
+            "Insufficient Storage",
+            msg,
+            None,
+            None,
+        ),
+        GatewayError::Unavailable(msg) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Service Unavailable",
+            msg,
+            None,
+            None,
         ),
         GatewayError::BadGateway(msg) => (StatusCode::BAD_GATEWAY, "Bad Gateway", msg, None, None),
         GatewayError::GatewayTimeout(msg) => (
@@ -5717,6 +5936,75 @@ mod tests {
         assert_eq!(first.status(), StatusCode::OK);
     }
 
+    /// Polls `condition` until it holds; fails after ten seconds.
+    async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{what}");
+    }
+
+    #[test]
+    fn a_request_waits_thirty_seconds_for_a_place_by_default() {
+        assert_eq!(
+            GatewayConfig::default().request_queue_timeout(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            DEFAULT_GATEWAY_REQUEST_QUEUE_TIMEOUT,
+            Duration::from_millis(DEFAULT_GATEWAY_REQUEST_QUEUE_TIMEOUT_MS)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn thirty_two_requests_are_inside_a_slow_provider_at_once_and_the_next_is_served_when_one_ends(
+    ) {
+        let data = b"a block every request asks for";
+        let cid = cid_from_data(CODEC_RAW, data);
+        let provider = crate::gated_provider::GatedProvider::new(&[data], &[data]);
+        let _release = provider.release_on_drop();
+        let state = GatewayState::with_provider_config(provider.clone(), GatewayConfig::default());
+        let places = 32;
+
+        let requests = (0..=places)
+            .map(|_| {
+                tokio::spawn(ipfs_get(
+                    State(state.clone()),
+                    Path(cid.to_string()),
+                    RawQuery(Some("format=raw".into())),
+                    Method::GET,
+                    HeaderMap::new(),
+                ))
+            })
+            .collect::<Vec<_>>();
+
+        wait_until("32 requests did not reach the provider", || {
+            provider.reads_of(data) == places
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(
+            provider.reads_of(data),
+            places,
+            "the 33rd request waits for a place"
+        );
+
+        provider.let_through(1);
+        wait_until("the 33rd request did not reach the provider", || {
+            provider.reads_of(data) == places + 1
+        })
+        .await;
+
+        provider.let_through(places);
+        for request in requests {
+            let response = request.await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+    }
+
     const TEST_PARTITION: &str = "test-partition";
 
     /// A request that names the test partition, as Orivon's requests name theirs.
@@ -6150,6 +6438,7 @@ mod tests {
         InvalidName,
         Expired,
         TimedOut,
+        Incomplete,
         Broken,
     }
 
@@ -6171,6 +6460,9 @@ mod tests {
                 RecordOutcome::Expired => Err(NamesysError::ExpiredIpnsRecord),
                 RecordOutcome::TimedOut => Err(NamesysError::InvalidIpnsRecord(
                     "request timed out".into(),
+                )),
+                RecordOutcome::Incomplete => Err(NamesysError::LookupIncomplete(
+                    "no DHT peer answered the record lookup".into(),
                 )),
                 RecordOutcome::Broken => Err(NamesysError::InvalidIpnsSignature),
             }
@@ -6215,6 +6507,41 @@ mod tests {
         }
     }
 
+    /// A resolver that says where its record came from.
+    struct SourcedResolver(RecordSource);
+
+    #[async_trait::async_trait]
+    impl NameResolver for SourcedResolver {
+        async fn resolve_name(&self, name: &str) -> NamesysResult<String> {
+            Err(NamesysError::NotFound(name.to_string()))
+        }
+
+        async fn resolve_ipns_record(&self, _name: &str) -> NamesysResult<Vec<u8>> {
+            Ok(vec![7, 7])
+        }
+
+        async fn resolve_ipns_record_sourced(&self, name: &str) -> NamesysResult<(Vec<u8>, RecordSource)> {
+            self.resolve_ipns_record(name).await.map(|bytes| (bytes, self.0))
+        }
+    }
+
+    #[tokio::test]
+    async fn format_ipns_record_says_where_the_record_came_from_and_a_resolver_that_does_not_say_read_the_network() {
+        for source in [RecordSource::Network, RecordSource::Kept, RecordSource::Seen] {
+            let app = router_with_provider_and_name_resolver(
+                Arc::new(SqliteBlockStore::in_memory(1024 * 1024).unwrap()),
+                Arc::new(SourcedResolver(source)),
+            );
+            let (status, headers, _) =
+                trustless_get(app, Method::GET, "/ipns/k51qexample?format=ipns-record", &[]).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(headers.get(IPNS_RECORD_SOURCE).unwrap(), source.as_str());
+        }
+        let app = record_router(RecordOutcome::Bytes(vec![1]));
+        let (_, headers, _) = trustless_get(app, Method::GET, "/ipns/k51qexample?format=ipns-record", &[]).await;
+        assert_eq!(headers.get(IPNS_RECORD_SOURCE).unwrap(), "network");
+    }
+
     #[tokio::test]
     async fn format_ipns_record_head_has_headers_and_no_body() {
         let app = record_router(RecordOutcome::Bytes(vec![1, 2, 3]));
@@ -6242,6 +6569,7 @@ mod tests {
             (RecordOutcome::Expired, StatusCode::NOT_FOUND),
             (RecordOutcome::InvalidName, StatusCode::BAD_REQUEST),
             (RecordOutcome::TimedOut, StatusCode::GATEWAY_TIMEOUT),
+            (RecordOutcome::Incomplete, StatusCode::GATEWAY_TIMEOUT),
             (RecordOutcome::Broken, StatusCode::BAD_GATEWAY),
         ] {
             let app = record_router(outcome);
@@ -6399,6 +6727,30 @@ mod tests {
                 Err(NamesysError::NotFound(name.to_string()))
             }
         }
+    }
+
+    struct IncompleteNameResolver;
+
+    #[async_trait::async_trait]
+    impl NameResolver for IncompleteNameResolver {
+        async fn resolve_name(&self, _name: &str) -> NamesysResult<String> {
+            Err(NamesysError::LookupIncomplete(
+                "DHT record lookup timed out".into(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_whose_lookup_did_not_complete_is_a_timeout_not_a_missing_name() {
+        let app = router_with_provider_and_name_resolver(
+            Arc::new(SqliteBlockStore::in_memory(1024 * 1024).unwrap()),
+            Arc::new(IncompleteNameResolver),
+        );
+
+        let (status, _headers, _body) =
+            trustless_get_bare(app, Method::GET, "/ipns/k51qexample/page", &[]).await;
+
+        assert_eq!(status, StatusCode::GATEWAY_TIMEOUT);
     }
 
     struct SlowProvider {

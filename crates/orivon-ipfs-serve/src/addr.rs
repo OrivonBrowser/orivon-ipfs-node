@@ -124,6 +124,24 @@ pub(crate) fn candidate_from_observed(
     Some(Multiaddr::empty().with(ip).with(Protocol::Tcp(port)))
 }
 
+/// The IPv4 address and port a remote saw us at, as it reported them: the port is the one the
+/// connection left from, as the remote's router saw it. `None` for a relayed address, anything but
+/// TCP over IPv4, and a private IP unless `allow_local`.
+pub(crate) fn observed_ipv4_tcp(observed: &Multiaddr, allow_local: bool) -> Option<(Ipv4Addr, u16)> {
+    let mut parts = observed.iter();
+    let ip = match parts.next()? {
+        Protocol::Ip4(ip) if allow_local || ipv4_is_public(ip) => ip,
+        _ => return None,
+    };
+    let Protocol::Tcp(port) = parts.next()? else {
+        return None;
+    };
+    if parts.any(|part| !matches!(part, Protocol::P2p(_))) {
+        return None;
+    }
+    Some((ip, port))
+}
+
 /// Candidate addresses and the peers that reported each. Remote peers can say anything about where
 /// they see us, so a candidate is passed on to AutoNAT only once enough different peers agree.
 pub(crate) struct Observations {
@@ -208,6 +226,34 @@ mod tests {
         assert_eq!(
             candidate_from_observed(&addr("/ip4/127.0.0.1/tcp/1"), 4801, true),
             Some(addr("/ip4/127.0.0.1/tcp/4801"))
+        );
+    }
+
+    #[test]
+    fn the_observed_address_keeps_the_port_the_remote_saw() {
+        assert_eq!(
+            observed_ipv4_tcp(&addr("/ip4/93.184.216.34/tcp/51234"), false),
+            Some((Ipv4Addr::new(93, 184, 216, 34), 51234))
+        );
+        assert_eq!(
+            observed_ipv4_tcp(
+                &addr("/ip4/93.184.216.34/tcp/51234/p2p/12D3KooWNDpFqyse9kR7aZwgEzh4U1mL6Zz6jEuRNFXJxL5D2KPP"),
+                false
+            ),
+            Some((Ipv4Addr::new(93, 184, 216, 34), 51234))
+        );
+        for text in [
+            "/ip4/127.0.0.1/tcp/1",
+            "/ip4/192.168.1.5/tcp/1",
+            "/ip6/2606:2800:220:1:248:1893:25c8:1946/tcp/1",
+            "/ip4/93.184.216.34/udp/1/quic-v1",
+            "/ip4/93.184.216.34/tcp/1/p2p/12D3KooWNDpFqyse9kR7aZwgEzh4U1mL6Zz6jEuRNFXJxL5D2KPP/p2p-circuit",
+        ] {
+            assert_eq!(observed_ipv4_tcp(&addr(text), false), None, "{text}");
+        }
+        assert_eq!(
+            observed_ipv4_tcp(&addr("/ip4/127.0.0.1/tcp/7"), true),
+            Some((Ipv4Addr::LOCALHOST, 7))
         );
     }
 

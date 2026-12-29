@@ -11,10 +11,13 @@ use crate::provide::{
     provider_key, AddOutcome, Provided, ProvidingEntry, Reachability, TooMany, MAX_ANNOUNCING,
     REANNOUNCE_EVERY,
 };
+use crate::punch::{Punch, PunchState, PunchStatus, Verdict, HOLD_RESERVATIONS};
 use crate::relay::Relays;
 use cid::Cid;
 use libp2p::autonat;
-use libp2p::kad::{self, QueryId, QueryResult, RecordKey};
+use libp2p::kad::{self, PutRecordError, QueryId, QueryResult, Quorum, Record, RecordKey};
+use crate::put::{PutSnapshot, PutWatch};
+use tokio::sync::{oneshot, watch};
 use libp2p::multiaddr::Protocol;
 use libp2p::swarm::SwarmEvent;
 use libp2p::{identify, Multiaddr, PeerId, Swarm};
@@ -33,7 +36,15 @@ pub const MAX_OUTBOUND_CONNECTIONS: u32 = 128;
 /// A connection with no open stream closes after this, unless its peer is one the node keeps.
 pub(crate) const IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(60);
 pub(crate) const KAD_QUERY_TIMEOUT: Duration = Duration::from_secs(60);
-const KAD_BOOTSTRAP_EVERY: Duration = Duration::from_secs(10 * 60);
+/// How many peers one DHT query of the serve swarm asks at a time. The default of 3 made the walk of a record put take 14 s; the light
+/// client's lookups ask 10 at a time and end in about 9 s.
+pub(crate) const KAD_PARALLELISM: usize = 10;
+/// How long a peer of a DHT query of the serve swarm may take to answer before the query goes on without it: a walk ends only when every peer it
+/// asked has answered or failed, so a peer that never answers held a record put for the default 10 s.
+pub(crate) const KAD_PEER_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often the routing table is filled again. One walk costs about 1,100 connections and 7 MiB
+/// received over five minutes, so ten minutes between walks kept the node busy half of the time.
+const KAD_BOOTSTRAP_EVERY: Duration = Duration::from_secs(60 * 60);
 /// Peers that serve AutoNAT v1, remembered so a probe has someone to ask after the connections
 /// the DHT opened have closed.
 const MAX_AUTONAT_SERVERS: usize = 16;
@@ -51,7 +62,9 @@ pub struct DhtConfig {
 /// What a serve node needs beyond dialing out, to be reached and to announce.
 #[derive(Debug, Clone)]
 pub struct P2pConfig {
-    /// TCP port the swarm listens on, on every IPv4 and IPv6 interface.
+    /// TCP port the swarm listens on, on every IPv4 and IPv6 interface. 0 means no listener: the
+    /// node opens connections only, and a peer reaches it through a relay's reservation, so a relay
+    /// must be named.
     pub port: u16,
     /// A DHT client and reachability detection; without it the node accepts connections and
     /// announces nothing.
@@ -65,6 +78,15 @@ pub struct P2pConfig {
     pub autonat: autonat::v1::Config,
     /// Treats the loopback address as confirmed and the node as public, with no AutoNAT. For tests.
     pub assume_public: bool,
+    /// The local TCP port every connection the node opens leaves from, so that what a relay sees
+    /// of the node is one address a visitor can be told to dial. Names the node as one that
+    /// punches: it looks for relays by the hop protocol they advertise, holds reservations on two
+    /// of them, and speaks DCUtR. Not combined with a listener (`port` is 0).
+    pub punch_port: Option<u16>,
+    /// The node only dials out: no listener (`port` is 0), no relay and no punching, so nothing
+    /// reaches it and nothing is announced. It is for a DHT client that puts and reads records,
+    /// which needs no way to be reached.
+    pub dial_only: bool,
 }
 
 impl P2pConfig {
@@ -84,7 +106,22 @@ impl P2pConfig {
                 ..autonat::v1::Config::default()
             },
             assume_public: false,
+            punch_port: None,
+            dial_only: false,
         }
+    }
+
+    /// A node that only dials out, on the DHT of `bootstrap`: the configuration of a node that
+    /// puts records and has no way to be reached.
+    pub fn dialing(bootstrap: Vec<String>) -> Self {
+        let mut config = Self::new(0).with_dht(bootstrap);
+        config.dial_only = true;
+        config
+    }
+
+    pub fn with_punch_port(mut self, port: u16) -> Self {
+        self.punch_port = Some(port);
+        self
     }
 
     pub fn with_dht(mut self, bootstrap: Vec<String>) -> Self {
@@ -104,11 +141,19 @@ impl P2pConfig {
 
     /// The value of the `x-orivon-node-features` header.
     pub fn features(&self) -> &'static str {
-        match (self.dht.is_some(), !self.relays.is_empty()) {
-            (false, false) => "serve,listen",
-            (true, false) => "serve,listen,provide",
-            (false, true) => "serve,listen,relay",
-            (true, true) => "serve,listen,provide,relay",
+        match (
+            self.dht.is_some(),
+            !self.relays.is_empty(),
+            self.punch_port.is_some(),
+        ) {
+            (false, false, false) => "serve,listen",
+            (true, false, false) => "serve,listen,provide",
+            (false, true, false) => "serve,listen,relay",
+            (true, true, false) => "serve,listen,provide,relay",
+            (false, false, true) => "serve,listen,punch",
+            (true, false, true) => "serve,listen,provide,punch",
+            (false, true, true) => "serve,listen,relay,punch",
+            (true, true, true) => "serve,listen,provide,relay,punch",
         }
     }
 }
@@ -123,6 +168,8 @@ pub enum ProvideError {
     TooMany,
     #[error("the node stopped")]
     Stopped,
+    #[error("the DHT could not take the record: {0}")]
+    Failed(String),
 }
 
 impl From<TooMany> for ProvideError {
@@ -142,6 +189,8 @@ pub struct NodeStatus {
     pub relays: Vec<Multiaddr>,
     pub reachability: Reachability,
     pub providing: Vec<ProvidingEntry>,
+    /// What hole punching has found; `None` on a node that was not started to punch.
+    pub punch: Option<PunchStatus>,
 }
 
 fn unix_ms() -> u64 {
@@ -232,10 +281,31 @@ pub(crate) struct P2p {
     reachability: Reachability,
     provided: Provided,
     announcing: HashMap<QueryId, Cid>,
+    /// Records being stored on the DHT, each with the channel its caller watches.
+    puts: HashMap<QueryId, PutRun>,
     observations: Observations,
     autonat_servers: HashSet<PeerId>,
     relays: Relays,
     next_bootstrap: Instant,
+    /// When this swarm was made, and how many of `ROUTING_MARKS` its routing table has reached,
+    /// so that the time a node takes to find its first peers is in its log.
+    born: Instant,
+    routing_marked: usize,
+    punch: Option<Punch>,
+    /// The state hole punching was last logged in.
+    punch_logged: PunchState,
+}
+
+/// The sizes of the routing table that are logged, once each, with the time it took to reach them.
+const ROUTING_MARKS: [usize; 3] = [1, 10, 50];
+
+/// A put in progress, and what its caller has been told.
+struct PutRun {
+    key: RecordKey,
+    progress: watch::Sender<PutSnapshot>,
+    started: Instant,
+    /// Whether the walk to the closest peers has ended and the sending has begun.
+    sending: bool,
 }
 
 impl P2p {
@@ -260,7 +330,7 @@ impl P2p {
             dht: config.dht.is_some(),
             wildcard,
             listen: BTreeSet::new(),
-            external: if config.assume_public {
+            external: if config.assume_public && config.port != 0 {
                 BTreeSet::from([assumed_address(config.port)])
             } else {
                 BTreeSet::new()
@@ -268,16 +338,84 @@ impl P2p {
             reachability,
             provided,
             announcing: HashMap::new(),
+            puts: HashMap::new(),
             observations: Observations::new(config.min_observations),
             autonat_servers: HashSet::new(),
             relays: Relays::new(relays, now),
             next_bootstrap: now + KAD_BOOTSTRAP_EVERY,
+            born: now,
+            routing_marked: 0,
+            punch: config.punch_port.map(|_| Punch::new(now)),
+            punch_logged: PunchState::Off,
         }
     }
 
     /// Asks every relay for a reservation. Without it the first ask waits for the next tick.
     pub(crate) fn listen_relays(&mut self, swarm: &mut Swarm<Behaviour>, now: Instant) {
-        self.relays.listen(swarm, now);
+        self.ask_relays(swarm, now);
+    }
+
+    /// Asks the relays the person named, and, when the node punches and holds fewer reservations
+    /// than it wants, the next relay found by the hop protocol, one at a time.
+    fn ask_relays(&mut self, swarm: &mut Swarm<Behaviour>, now: Instant) {
+        if let Some(punch) = self.punch.as_mut() {
+            for peer in punch.pool.expired(now) {
+                tracing::debug!(%peer, "a relay did not answer, giving it up");
+                if self.relays.cancel_discovered(swarm, &peer) {
+                    punch.pool.ended(&peer, now);
+                }
+            }
+            if self.relays.held_count() < HOLD_RESERVATIONS {
+                if let Some((peer, listen)) = punch.pool.take_next(now) {
+                    tracing::info!(%peer, "asking a relay found by its hop protocol for a reservation");
+                    self.relays.add_discovered(peer, listen, now);
+                }
+            }
+        }
+        let failed = self.relays.listen(swarm, now);
+        if let Some(punch) = self.punch.as_mut() {
+            for peer in failed {
+                punch.pool.ended(&peer, now);
+            }
+        }
+        self.log_punch_state(now);
+    }
+
+    /// Gives the hole-punch behaviour the address the relays agree on, and takes it away when they
+    /// stop agreeing: a visitor is told that address or none.
+    fn sync_candidate(&mut self, swarm: &mut Swarm<Behaviour>, now: Instant) {
+        let Some(punch) = self.punch.as_mut() else {
+            return;
+        };
+        let wanted = match punch.verdict(now) {
+            Verdict::Candidate(addr) => Some(addr),
+            _ => None,
+        };
+        if wanted == punch.named {
+            return;
+        }
+        if let Some(dcutr) = swarm.behaviour_mut().dcutr.as_mut() {
+            dcutr.clear_candidates();
+            if let Some(addr) = &wanted {
+                dcutr.add_candidate(addr.clone());
+            }
+        }
+        match &wanted {
+            Some(candidate) => tracing::info!(%candidate, "hole punch: the relays agree on the address visitors are told"),
+            None => tracing::info!("hole punch: the relays no longer agree on an address, visitors are told none"),
+        }
+        punch.named = wanted;
+    }
+
+    fn log_punch_state(&mut self, now: Instant) {
+        let Some(punch) = self.punch.as_ref() else {
+            return;
+        };
+        let state = punch.state(self.relays.held_count(), now);
+        if state != self.punch_logged {
+            tracing::info!(from = self.punch_logged.as_str(), to = state.as_str(), "hole punch");
+            self.punch_logged = state;
+        }
     }
 
     /// Announces `cid` and, listed under it, `members`; returns how many members fit.
@@ -307,6 +445,85 @@ impl P2p {
         removed.was_named
     }
 
+    /// Starts storing a record on the peers closest to its key, and hands the caller what to watch:
+    /// how many peers took it so far, and when the put is over. The count at the end is the count
+    /// of peers that took it; none is 0, not an error. Needs no reachability: the node only asks.
+    pub(crate) fn put_record(
+        &mut self,
+        swarm: &mut Swarm<Behaviour>,
+        key: Vec<u8>,
+        value: Vec<u8>,
+        respond: oneshot::Sender<Result<PutWatch, ProvideError>>,
+    ) {
+        if !self.dht {
+            let _ = respond.send(Err(ProvideError::NoDht));
+            return;
+        }
+        let Some(kad) = swarm.behaviour_mut().kad.as_mut() else {
+            let _ = respond.send(Err(ProvideError::NoDht));
+            return;
+        };
+        let key = RecordKey::new(&key);
+        match kad.put_record(Record::new(key.clone(), value), Quorum::All) {
+            Ok(query) => {
+                let (progress, watch) = watch::channel(PutSnapshot::default());
+                tracing::info!(phase = "ipns_put_start", "record put started");
+                self.puts.insert(
+                    query,
+                    PutRun {
+                        key,
+                        progress,
+                        started: Instant::now(),
+                        sending: false,
+                    },
+                );
+                let _ = respond.send(Ok(watch));
+            }
+            Err(err) => {
+                let _ = respond.send(Err(ProvideError::Failed(err.to_string())));
+            }
+        }
+    }
+
+    /// Tells every watcher how many peers hold the record it is putting. Cheap when nothing is
+    /// being put, so it runs at every swarm event and tick.
+    pub(crate) fn poll_puts(&mut self, swarm: &mut Swarm<Behaviour>) {
+        if self.puts.is_empty() {
+            return;
+        }
+        let Some(kad) = swarm.behaviour_mut().kad.as_mut() else {
+            return;
+        };
+        for (query, run) in self.puts.iter_mut() {
+            if !run.sending && kad.put_record_sending(query) {
+                run.sending = true;
+                tracing::info!(
+                    phase = "ipns_put_walk",
+                    ms = run.started.elapsed().as_millis() as u64,
+                    "the peers closest to the record were found"
+                );
+            }
+            let Some(peers) = kad.put_record_successes(query) else {
+                continue;
+            };
+            let first = run.progress.borrow().peers == 0 && peers > 0;
+            if run.progress.send_if_modified(|snapshot| {
+                if snapshot.peers == peers {
+                    return false;
+                }
+                snapshot.peers = peers;
+                true
+            }) && first
+            {
+                tracing::info!(
+                    phase = "ipns_put_first_peer",
+                    ms = run.started.elapsed().as_millis() as u64,
+                    "the first peer took the record"
+                );
+            }
+        }
+    }
+
     pub(crate) fn status(&self, peer: PeerId) -> NodeStatus {
         let listen = if self.listen.is_empty() {
             self.wildcard.clone()
@@ -326,6 +543,9 @@ impl P2p {
             relays: self.relays.held(),
             reachability: self.reachability,
             providing: self.provided.snapshot(),
+            punch: self.punch.as_ref().map(|punch| {
+                punch.status(self.relays.held_count(), Instant::now())
+            }),
         }
     }
 
@@ -335,6 +555,7 @@ impl P2p {
         event: &SwarmEvent<BehaviourEvent>,
         now: Instant,
     ) {
+        self.poll_puts(swarm);
         match event {
             SwarmEvent::NewListenAddr {
                 listener_id,
@@ -360,7 +581,10 @@ impl P2p {
                 addresses,
                 reason,
             } => {
-                if self.relays.closed(swarm, *listener_id, reason, now) {
+                if let Some(discovered) = self.relays.closed(swarm, *listener_id, reason, now) {
+                    if let (Some(punch), Some(peer)) = (self.punch.as_mut(), discovered) {
+                        punch.pool.ended(&peer, now);
+                    }
                     self.sync_relayed(now);
                     return;
                 }
@@ -372,6 +596,11 @@ impl P2p {
             SwarmEvent::ExternalAddrConfirmed { address } if is_circuit(address) => {
                 if self.relays.confirmed(address, now) {
                     tracing::info!(%address, "relay reservation accepted");
+                    if let (Some(punch), Some(peer)) =
+                        (self.punch.as_mut(), self.relays.discovered_peer(address))
+                    {
+                        punch.pool.reserved(&peer, now);
+                    }
                     self.sync_relayed(now);
                     self.provided.address_added(now);
                 }
@@ -392,12 +621,50 @@ impl P2p {
             SwarmEvent::ExternalAddrExpired { address } => {
                 self.external.remove(address);
             }
+            SwarmEvent::ConnectionEstablished {
+                connection_id,
+                endpoint,
+                ..
+            } => {
+                if let Some(punch) = self.punch.as_mut() {
+                    punch.connection_opened(
+                        *connection_id,
+                        endpoint.is_dialer() && !endpoint.is_relayed(),
+                    );
+                }
+            }
+            SwarmEvent::ConnectionClosed { connection_id, .. } => {
+                if let Some(punch) = self.punch.as_mut() {
+                    punch.connection_closed(connection_id);
+                }
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Dcutr(event)) => {
+                if let Some(punch) = self.punch.as_mut() {
+                    match &event.result {
+                        Ok(connection) => {
+                            punch.punched += 1;
+                            tracing::info!(peer = %event.remote_peer_id, ?connection, "hole punch: direct connection opened");
+                        }
+                        Err(err) => {
+                            punch.failed += 1;
+                            tracing::info!(peer = %event.remote_peer_id, %err, "hole punch: failed");
+                        }
+                    }
+                }
+            }
             SwarmEvent::Behaviour(BehaviourEvent::Identify(identify::Event::Received {
                 peer_id,
+                connection_id,
                 info,
-                ..
-            })) => self.on_identify(swarm, *peer_id, info),
-            SwarmEvent::Behaviour(BehaviourEvent::Kad(event)) => self.on_kad(event, now),
+            })) => {
+                self.on_identify(swarm, *peer_id, info);
+                if let Some(punch) = self.punch.as_mut() {
+                    let named = self.relays.names_peer(peer_id);
+                    punch.on_identify(*peer_id, *connection_id, info, named, self.allow_local, now);
+                    self.sync_candidate(swarm, now);
+                }
+            }
+            SwarmEvent::Behaviour(BehaviourEvent::Kad(event)) => self.on_kad(swarm, event, now),
             SwarmEvent::Behaviour(BehaviourEvent::Autonat(event)) => {
                 tracing::debug!(?event, "autonat");
                 self.sync_reachability(swarm, now);
@@ -445,7 +712,52 @@ impl P2p {
         }
     }
 
-    fn on_kad(&mut self, event: &kad::Event, now: Instant) {
+    fn on_kad(&mut self, swarm: &mut Swarm<Behaviour>, event: &kad::Event, now: Instant) {
+        if matches!(event, kad::Event::RoutingUpdated { .. }) && self.routing_marked < ROUTING_MARKS.len() {
+            if let Some(kad) = swarm.behaviour_mut().kad.as_mut() {
+                let peers: usize = kad.kbuckets().map(|bucket| bucket.num_entries()).sum();
+                while self.routing_marked < ROUTING_MARKS.len() && peers >= ROUTING_MARKS[self.routing_marked] {
+                    tracing::info!(
+                        phase = "dht_routing_peers",
+                        peers = ROUTING_MARKS[self.routing_marked],
+                        ms = now.duration_since(self.born).as_millis() as u64,
+                        "the routing table reached this many peers"
+                    );
+                    self.routing_marked += 1;
+                }
+            }
+            return;
+        }
+        if let kad::Event::OutboundQueryProgressed {
+            id,
+            result: QueryResult::PutRecord(result),
+            ..
+        } = event
+        {
+            if let Some(run) = self.puts.remove(id) {
+                let stored = match result {
+                    Ok(_) => kad::K_VALUE.get(),
+                    Err(PutRecordError::QuorumFailed { success, .. })
+                    | Err(PutRecordError::Timeout { success, .. }) => success.len(),
+                };
+                // The copy kept for the query is not ours to hold: the node decides when a
+                // record is sent again.
+                if let Some(kad) = swarm.behaviour_mut().kad.as_mut() {
+                    kad.remove_record(&run.key);
+                }
+                tracing::info!(
+                    phase = "ipns_put_done",
+                    peers = stored,
+                    ms = run.started.elapsed().as_millis() as u64,
+                    "record put ended"
+                );
+                run.progress.send_replace(PutSnapshot {
+                    peers: stored,
+                    done: true,
+                });
+            }
+            return;
+        }
         let kad::Event::OutboundQueryProgressed {
             id,
             result: QueryResult::StartProviding(result),
@@ -504,7 +816,8 @@ impl P2p {
 
     /// Once a second: starts the announcements that are due and refreshes the routing table.
     pub(crate) fn tick(&mut self, swarm: &mut Swarm<Behaviour>, now: Instant) {
-        self.relays.listen(swarm, now);
+        self.poll_puts(swarm);
+        self.ask_relays(swarm, now);
         self.sync_reachability(swarm, now);
         if !self.dht {
             return;

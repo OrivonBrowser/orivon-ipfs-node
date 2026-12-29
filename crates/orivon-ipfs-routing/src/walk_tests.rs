@@ -109,7 +109,10 @@ impl Reached {
 }
 
 /// Runs `server` behind a door that lets a connection through after `delay`.
-async fn behind_a_door(mut server: DhtServer, delay: Duration) -> Reached {
+async fn behind_a_door<B>(mut server: libp2p::Swarm<B>, delay: Duration) -> Reached
+where
+    B: NetworkBehaviour<ToSwarm: Send> + Send,
+{
     let id = *server.local_peer_id();
     let port = loop {
         if let SwarmEvent::NewListenAddr { address, .. } = server.select_next_some().await {
@@ -302,6 +305,33 @@ async fn a_walk_that_reached_nobody_new_has_not_shown_there_is_nobody() {
         );
         assert_eq!(start.opened(), walk);
     }
+
+    // A listing says it in `complete`, and a record is not said to be nowhere.
+    let listed = dht.lookup(&content(1)).await.unwrap();
+    assert!(listed.providers.is_empty() && !listed.complete, "{listed:?}");
+    let told = dht.records(b"/ipns/somebody").await;
+    assert!(matches!(told, Err(RoutingError::Dht(_))), "{told:?}");
+}
+
+/// A listing asks further starting peers too before it says there is nobody, and is a walk of its
+/// own: it neither has what another found nor leaves its own behind.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listing_asks_every_starting_peer_and_shares_no_walk() {
+    let near = behind_a_door(server(), Duration::ZERO).await;
+    let mut far = server();
+    let provider = holds(&mut far, &content(2));
+    let far = behind_a_door(far, Duration::ZERO).await;
+    let names = Arc::new(Records::default());
+    let dht = client_with(vec![near.listed(), far.named()], names);
+
+    for _ in 0..2 {
+        let listed = dht.lookup(&content(2)).await.unwrap();
+        assert_eq!(ids(&listed.providers), [provider.as_str()]);
+        assert!(listed.complete, "{listed:?}");
+        assert_eq!(dht.walks.under_way(), 0);
+    }
+    let nobody = dht.lookup(&content(3)).await.unwrap();
+    assert!(nobody.providers.is_empty() && nobody.complete, "{nobody:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -428,4 +458,119 @@ async fn a_name_is_looked_up_only_where_the_addresses_without_one_lead_nowhere()
     let asked = Instant::now();
     assert_eq!(dht.providers(&content(2)).await.unwrap().len(), 1);
     assert!(asked.elapsed() < SLOW, "{:?}", asked.elapsed());
+}
+
+/// A DHT server that knows of `known` and dials none of them itself, as the library's would to fill
+/// its table: whoever comes to their door comes from a walk.
+#[derive(NetworkBehaviour)]
+#[behaviour(prelude = "libp2p::swarm::derive_prelude")]
+struct Quiet {
+    kad: kad::Behaviour<MemoryStore>,
+    limits: connection_limits::Behaviour,
+}
+
+fn quiet_server(known: impl Iterator<Item = (PeerId, Multiaddr)>) -> libp2p::Swarm<Quiet> {
+    let mut swarm = SwarmBuilder::with_new_identity()
+        .with_tokio()
+        .with_tcp(
+            tcp::Config::default(),
+            noise::Config::new,
+            yamux::Config::default,
+        )
+        .unwrap()
+        .with_behaviour(|key| {
+            let id = key.public().to_peer_id();
+            let mut kad = kad::Behaviour::new(id, MemoryStore::new(id));
+            kad.set_mode(Some(kad::Mode::Server));
+            let none = connection_limits::ConnectionLimits::default();
+            Quiet {
+                kad,
+                limits: connection_limits::Behaviour::new(none.with_max_pending_outgoing(Some(0))),
+            }
+        })
+        .unwrap()
+        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(Duration::from_secs(60)))
+        .build();
+    for (peer, addr) in known {
+        swarm.behaviour_mut().kad.add_address(&peer, addr);
+    }
+    swarm
+        .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+        .unwrap();
+    swarm
+}
+
+/// Peers that take a connection and never say a word on it, all at one door, which counts the
+/// connections that are open. It hears of a close a moment after the walk's side has closed.
+struct Mute {
+    addr: Multiaddr,
+    open: Arc<AtomicUsize>,
+}
+
+async fn mute() -> Mute {
+    let door = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = format!("/ip4/127.0.0.1/tcp/{}", door.local_addr().unwrap().port());
+    let open = Arc::new(AtomicUsize::new(0));
+    let count = open.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = door.accept().await {
+            let count = count.clone();
+            count.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                count.fetch_sub(1, Ordering::SeqCst);
+            });
+        }
+    });
+    Mute {
+        addr: addr.parse().unwrap(),
+        open,
+    }
+}
+
+async fn wait_for(what: &str, mut condition: impl FnMut() -> bool) {
+    for _ in 0..200 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("waited too long for {what}");
+}
+
+/// The walks of requests that were given up go on for a while. However many there are, they hold no
+/// more sockets together than the budget, and none once they have ended.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_walks_of_dead_requests_share_the_budget_and_give_every_place_back() {
+    const PLACES: usize = 24;
+    let mute = mute().await;
+    let known = (0..60).map(|_| (PeerId::random(), mute.addr.clone()));
+    let start = behind_a_door(quiet_server(known), Duration::ZERO).await;
+    let mut dht = client(vec![start.listed()]);
+    dht.sockets = Arc::new(dht_sockets::SocketBudget::new(PLACES));
+
+    let contents: Vec<Cid> = (1..=8).map(content).collect();
+    futures::future::join_all(contents.iter().map(|cid| give_up_early(&dht, cid))).await;
+
+    // Three go on, each with ten peers to ask at a time and the one it starts from: more than there
+    // are places. With every place taken there are no more sockets than places.
+    let open = || mute.open.load(Ordering::SeqCst);
+    wait_for("every place to be taken, and no socket without one", || {
+        dht.sockets.free() == 0 && open() > PLACES / 2 && open() <= PLACES
+    })
+    .await;
+
+    let routing = ProviderRoutingClient::from(dht.clone());
+    for cid in &contents {
+        routing.no_longer_needed(cid);
+    }
+    wait_for("the places", || dht.sockets.free() == PLACES).await;
+    wait_for("the sockets", || open() == 0).await;
+}
+
+/// What the browser allows the node is 300 sockets.
+#[test]
+fn the_walks_leave_the_rest_of_the_node_a_third_of_the_sockets_the_browser_allows() {
+    const { assert!(DHT_SOCKETS <= 200) };
+    assert_eq!(dht_socket_budget().size(), DHT_SOCKETS);
 }

@@ -115,6 +115,19 @@ impl Server {
         answer.await.unwrap()
     }
 
+    /// `providers`, once there is one. A server does not confirm an announcement, so the node has
+    /// sent it and it arrives a moment later.
+    async fn announced(&self, key: Vec<u8>) -> Vec<ProviderRecord> {
+        for _ in 0..100 {
+            let records = self.providers(key.clone()).await;
+            if !records.is_empty() {
+                return records;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Vec::new()
+    }
+
     async fn announcements(&self) -> usize {
         let (reply, answer) = oneshot::channel();
         self.asks.send(Ask::Announcements(reply)).await.unwrap();
@@ -177,7 +190,7 @@ async fn a_provided_cid_reaches_the_dht_with_the_confirmed_address_and_is_renewe
     assert_eq!(first.external, vec![loopback(port)]);
     assert_eq!(first.providing[0].cid, cid.to_string());
     let key = cid.hash().to_bytes();
-    let records = server.providers(key.clone()).await;
+    let records = server.announced(key.clone()).await;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].provider, node.peer_id());
     assert!(
@@ -192,7 +205,15 @@ async fn a_provided_cid_reaches_the_dht_with_the_confirmed_address_and_is_renewe
     })
     .await;
     assert!(renewed.providing[0].announced.unwrap() >= first_time + 2_000);
-    assert!(server.announcements().await >= 2);
+    let mut announcements = 0;
+    for _ in 0..100 {
+        announcements = server.announcements().await;
+        if announcements >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(announcements >= 2, "{announcements}");
 }
 
 #[tokio::test]
@@ -246,7 +267,7 @@ async fn a_node_an_autonat_server_can_dial_turns_public_and_then_announces() {
         "{:?}",
         status.external
     );
-    let records = server.providers(cid.hash().to_bytes()).await;
+    let records = server.announced(cid.hash().to_bytes()).await;
     assert_eq!(records.len(), 1);
     assert!(
         names_address(&records[0], port),
@@ -329,7 +350,7 @@ async fn a_node_behind_a_relay_announces_the_circuit_address_whatever_autonat_sa
     assert!(status.external.is_empty(), "{:?}", status.external);
     assert_eq!(status.relays.len(), 1);
     let circuit = status.relays[0].to_string();
-    let records = server.providers(cid.hash().to_bytes()).await;
+    let records = server.announced(cid.hash().to_bytes()).await;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].provider, node.peer_id());
     assert!(
@@ -412,7 +433,7 @@ async fn every_file_of_a_provided_folder_is_announced_through_the_relay_and_with
     .await;
     let circuit = status.relays[0].to_string();
     for cid in std::iter::once(root).chain(names.iter().copied()) {
-        let records = server.providers(cid.hash().to_bytes()).await;
+        let records = server.announced(cid.hash().to_bytes()).await;
         assert_eq!(records.len(), 1, "no provider record for {cid}");
         assert_eq!(records[0].provider, node.peer_id());
         assert!(

@@ -1,11 +1,13 @@
 mod every_provider;
 mod message_room;
+mod opening;
 #[cfg(test)]
 mod outage_tests;
 mod peer_streams;
 mod set_aside;
 use every_provider::with_later_providers;
 use message_room::{Asked, MessageRoom, PeerRoom, Taken};
+use opening::Openings;
 use peer_streams::PeerStreams;
 
 use cid::Cid;
@@ -17,14 +19,17 @@ use libp2p::core::muxing::StreamMuxerBox;
 use libp2p::core::transport::Boxed;
 use libp2p::core::upgrade;
 use libp2p::multiaddr::Protocol;
-use libp2p::swarm::{NetworkBehaviour, Stream as Libp2pStream, SwarmEvent};
+use libp2p::swarm::dial_opts::DialOpts;
+use libp2p::swarm::{ConnectionId, NetworkBehaviour, Stream as Libp2pStream, SwarmEvent};
 use libp2p::StreamProtocol;
 use libp2p::{connection_limits, identify, noise, ping, yamux, Multiaddr, PeerId, Transport};
 use orivon_ipfs_core::{
-    block_data_range, verify_block, Block, BlockProvider, CoreError, Result as CoreResult,
+    block_data_range, can_verify_hash, verify_block, Block, BlockProvider, CoreError, Result as CoreResult,
     CODEC_DAG_PB, DEFAULT_MAX_BLOCK_SIZE, HASH_IDENTITY, HASH_SHA2_256,
 };
 use orivon_ipfs_dns::Names;
+use orivon_ipfs_namesys::pieces;
+use orivon_ipfs_namesys::wasi_http::{GetOptions, ProgressMark, WasiHttpError};
 use orivon_ipfs_routing::{Provider, ProviderRoutingClient, Transports};
 use orivon_ipfs_store::{
     BlockPartition, CachedProviderRecord, SqliteBlockStore, PROVIDER_CACHE_TTL,
@@ -65,7 +70,8 @@ use url::Url;
 
 const BAD_BITSWAP_PROVIDER_TTL: Duration = Duration::from_secs(30);
 /// An HTTP provider is given up when it says nothing for this long: no
-/// headers, or no further byte of the block.
+/// headers, or no further byte of the block. A request that is receiving
+/// bytes is never ended by it, however long the block takes on a slow line.
 const HTTP_PROVIDER_SILENCE: Duration = Duration::from_secs(20);
 /// The longest one block's transfer is left to run while bytes arrive: the
 /// time a caller that waits 45 s, pauses, and asks once more has for it.
@@ -86,17 +92,45 @@ const LOOKUPS_WITHIN: Duration = Duration::from_secs(30);
 // Two servers are asked for a block only until one of them sends its headers:
 // the other is dropped there, before its body costs anything, since a second
 // transfer sharing a slow line helps neither. A further one is asked beside
-// them only when neither has sent headers for this long.
+// them only when nothing has come from either for this long.
 const HTTP_PROVIDER_RACE_WIDTH: usize = 2;
 const HTTP_PROVIDER_HEDGE_AFTER: Duration = Duration::from_secs(5);
-#[cfg(test)]
-const SINGLE_HTTP_PROVIDER_SELF_HEDGE_AFTER: Duration = Duration::from_millis(200);
 const SINGLE_HTTP_PROVIDER_BITSWAP_HEDGE_AFTER: Duration = Duration::from_millis(150);
 const HTTP_PROVIDER_SCORE_TTL: Duration = Duration::from_secs(10 * 60);
 const MAX_HTTP_PROVIDER_SCORE_ENTRIES: usize = 64;
+/// How many sites keep a session at once; past it the one unused the longest is dropped.
+const MAX_SITE_SESSIONS: usize = 64;
+/// How long a session that no request touched is kept.
+const SITE_SESSION_IDLE_TTL: Duration = Duration::from_secs(10 * 60);
+/// How many HTTP providers one session remembers.
+const MAX_SITE_SESSION_PROVIDERS: usize = 4;
+/// How many blocks in a row a session provider may lack, or be beaten on (a late request the lookup
+/// answered, a slow request that lost its check), before it leaves the session.
+const SITE_SESSION_MISSES_BEFORE_LEAVING: u32 = 3;
+/// A session request still unanswered this long after it went out, however much it moves, may be
+/// checked against the lookup. "Late" means silent; this is slow in total, which a large block on a
+/// slow line is as well, so a check is bounded: one at a time for a provider, and further apart
+/// each time it finds nothing to change.
+const SITE_SESSION_SLOW_AFTER: Duration = Duration::from_secs(5);
+/// How long after a check that did not beat the session provider the next check of it may start;
+/// each such check in a row doubles the gap, up to `SITE_SESSION_CHECK_GAP_MAX`.
+const SITE_SESSION_CHECK_GAP: Duration = Duration::from_secs(10);
+const SITE_SESSION_CHECK_GAP_MAX: Duration = Duration::from_secs(120);
+/// An HTTP provider is late when it has not answered in this many times its usual time...
+const HTTP_PROVIDER_LATE_AFTER_USUAL_TIMES: u32 = 4;
+/// ...but never under this...
+const HTTP_PROVIDER_LATE_AFTER_MIN: Duration = Duration::from_secs(1);
+/// ...and never over this.
+const HTTP_PROVIDER_LATE_AFTER_MAX: Duration = Duration::from_secs(5);
+/// A provider with no usual time yet is late after this.
+const HTTP_PROVIDER_LATE_AFTER_UNSCORED: Duration = Duration::from_millis(1500);
+/// The late times above are for a provider that has sent nothing. One that stops in the middle of a
+/// block has the block's next piece asked of it after 3 seconds (`orivon_ipfs_namesys::pieces`),
+/// which loses nothing of what came, so a second source starts from the beginning only this long
+/// after the last byte. On a poor line a block often stands still for seconds and goes on.
+const HTTP_PROVIDER_STALLED_AFTER: Duration = Duration::from_secs(6);
 const DISABLE_HTTP_PROVIDER_SCORING_ENV: &str = "ORIVON_IPFS_DISABLE_HTTP_PROVIDER_SCORING";
 const DISABLE_SINGLE_HTTP_SELF_HEDGE_ENV: &str = "ORIVON_IPFS_DISABLE_SINGLE_HTTP_SELF_HEDGE";
-#[cfg(test)]
 const SINGLE_HTTP_SELF_HEDGE_AFTER_MS_ENV: &str = "ORIVON_IPFS_SINGLE_HTTP_SELF_HEDGE_AFTER_MS";
 const SINGLE_HTTP_SELF_HEDGE_MIN_SCORE_MS_ENV: &str =
     "ORIVON_IPFS_SINGLE_HTTP_SELF_HEDGE_MIN_SCORE_MS";
@@ -123,9 +157,24 @@ const ENABLE_TOP_LEVEL_MULTI_HTTP_FAILED_DIRECT_IP_BITSWAP_FALLBACK_ENV: &str =
 const TOP_LEVEL_MULTI_HTTP_FAILED_DIRECT_IP_BITSWAP_MIN_PROVIDERS_ENV: &str =
     "ORIVON_IPFS_TOP_LEVEL_MULTI_HTTP_FAILED_DIRECT_IP_BITSWAP_MIN_PROVIDERS";
 const TOP_LEVEL_MULTI_HTTP_FAILED_DIRECT_IP_BITSWAP_MIN_PROVIDERS: usize = 32;
-const MAX_CONCURRENT_HTTP_PROVIDER_FETCHES: usize = 8;
+/// How many requests to HTTP providers are in flight at once, for the whole node: every site and
+/// every provider together (`ORIVON_IPFS_MAX_CONCURRENT_HTTP_PROVIDER_FETCHES` replaces it). A
+/// read past it waits here for a place. 16 is what the pool keeps idle for a host
+/// (`wasi_http::MAX_IDLE_PER_KEY`, which this may not exceed), so a host answering them all gets
+/// its connections back for the next burst. A request holds its place until its block has arrived
+/// whole or it has failed: a block that keeps arriving holds it as long as it takes, up to
+/// `HTTP_PROVIDER_HARD_LIMIT`. The exception is a site session's request, which gives its
+/// place back when it is late or is being checked and goes on without one, the lookup beside it
+/// taking places of its own: the requests in flight can pass this limit by the number of those, one
+/// at most for each read in progress, which the gateway's own limit of requests bounds
+/// (`DEFAULT_GATEWAY_MAX_CONCURRENT_REQUESTS`).
+const MAX_CONCURRENT_HTTP_PROVIDER_FETCHES: usize = 16;
 const MAX_CONCURRENT_HTTP_PROVIDER_FETCHES_ENV: &str =
     "ORIVON_IPFS_MAX_CONCURRENT_HTTP_PROVIDER_FETCHES";
+const _: () = assert!(
+    MAX_CONCURRENT_HTTP_PROVIDER_FETCHES <= orivon_ipfs_namesys::wasi_http::MAX_IDLE_PER_KEY,
+    "a burst of provider fetches to one host must fit the connections the pool keeps for it"
+);
 const BITSWAP_CONNECTION_TIMEOUT: Duration = Duration::from_secs(10);
 // Start provider retry before a full dial timeout can dominate gateway TTFB.
 const BITSWAP_CONNECTION_READY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -142,6 +191,9 @@ const BITSWAP_INCOMING_STREAM_READ_TIMEOUT: Duration = Duration::from_secs(6);
 /// The largest message the protocol allows. A peer may fill it with the blocks
 /// of several wants.
 const MAX_BITSWAP_MESSAGE: usize = 4 * 1024 * 1024;
+/// A peer counts as heard from after each part of this size of a message, so one large block on a slow
+/// line is not a silence.
+const READ_HEARD_EVERY: u64 = 16 * 1024;
 // Multi-CID range batches should consume immediately adjacent Bitswap response
 // messages, then start bounded fallbacks for any missing CIDs. Longer waits
 // inflated local range TTFB without reducing command count in harness sweeps.
@@ -149,6 +201,9 @@ const BITSWAP_INCOMING_BATCH_PARTIAL_GRACE: Duration = Duration::from_millis(5);
 const BITSWAP_INCOMING_BATCH_PARTIAL_GRACE_MS_ENV: &str =
     "ORIVON_IPFS_BITSWAP_INCOMING_BATCH_PARTIAL_GRACE_MS";
 const BITSWAP_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(20);
+/// Longer than a connection may be idle. A peer that does not speak the ping protocol is asked again on a
+/// new stream each time, and a new stream starts the idle time over: the connection would never end.
+const BITSWAP_PING_INTERVAL: Duration = Duration::from_secs(30);
 const BITSWAP_SUCCESSFUL_PEER_TTL: Duration = Duration::from_secs(10 * 60);
 const BITSWAP_SUCCESSFUL_PEER_MAX_LATENCY_MS_ENV: &str =
     "ORIVON_IPFS_BITSWAP_SUCCESSFUL_PEER_MAX_LATENCY_MS";
@@ -271,6 +326,9 @@ const BITSWAP_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 // peer quickly or move to a fresh swarm/retry. Keep this narrower than the cold
 // request cap, but only for mixed trusted+provider candidate sets.
 const BITSWAP_TRUSTED_MIXED_REQUEST_TIMEOUT: Duration = Duration::from_secs(4);
+/// The longest a block is waited for from a peer that sends all the while, but not this block. Less than
+/// `BITSWAP_REQUEST_TIMEOUT`, which takes the whole client for dead and starts another.
+const BITSWAP_SENDING_PEER_TIMEOUT: Duration = Duration::from_secs(12);
 const BITSWAP_MAX_PENDING_OUTGOING_CONNECTIONS: u32 = 16;
 const BITSWAP_MAX_ESTABLISHED_CONNECTIONS: u32 = 16;
 // Keep one command from filling every pending outgoing dial slot. Page loads
@@ -354,7 +412,7 @@ pub enum RetrievalError {
     // provider is read through orivon_ipfs_namesys::wasi_http, whose
     // failures are `HttpClient` and whose non-2xx answers are `HttpStatus`.
     #[error("http client: {0}")]
-    HttpClient(#[from] orivon_ipfs_namesys::wasi_http::WasiHttpError),
+    HttpClient(#[from] WasiHttpError),
     #[error("http provider answered status {0}")]
     HttpStatus(u16),
     /// A 429 or 503 that said when to come back.
@@ -374,12 +432,81 @@ pub enum RetrievalError {
         timeout_peers: Vec<String>,
         connection_timeout_peers: Vec<String>,
     },
+    /// This node's own block-store task failed (it panicked or was cancelled): asking again cannot mend it.
+    #[error("block store task failed: {0}")]
+    StoreTask(String),
     #[error("bitswap request timed out")]
     BitswapTimeout,
     #[error("no HTTP-capable providers found")]
     NoHttpProviders,
     #[error("no Bitswap-capable providers found")]
     NoBitswapProviders,
+    #[error("http provider limiter closed: {0}")]
+    LimiterClosed(String),
+    /// The failure of a fetch that another request led and this one joined: the leader's error
+    /// cannot be cloned, so its text and `kind` travel instead.
+    #[error("coalesced block fetch failed: {message}")]
+    Shared {
+        kind: FetchFailureKind,
+        message: String,
+    },
+}
+
+/// What asking again can do for a fetch that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchFailureKind {
+    /// No provider has the block, as far as the lookup could tell.
+    NoProvider,
+    /// A peer or provider was asked and did not answer in time.
+    Timeout,
+    /// A peer or provider failed or sent bytes that are not the block: another peer, or the same
+    /// one a moment later, may serve it.
+    Retryable,
+    /// Asking again cannot mend it: the store, a URL, a closed limiter.
+    Final,
+}
+
+impl FetchFailureKind {
+    /// Whether the same block may be fetched by asking again.
+    pub fn may_arrive_later(self) -> bool {
+        self != Self::Final
+    }
+}
+
+impl RetrievalError {
+    /// The class of this failure, kept when a fetch is shared between requests.
+    pub fn kind(&self) -> FetchFailureKind {
+        match self {
+            Self::Shared { kind, .. } => *kind,
+            Self::NoHttpProviders | Self::NoBitswapProviders => FetchFailureKind::NoProvider,
+            Self::BitswapTimeout | Self::LookupUnfinished(_) => FetchFailureKind::Timeout,
+            Self::Store(_) | Self::StoreTask(_) | Self::Url(_) | Self::LimiterClosed(_) => {
+                FetchFailureKind::Final
+            }
+            Self::Core(CoreError::HashMismatch { .. } | CoreError::BlockTooLarge { .. }) => {
+                FetchFailureKind::Retryable
+            }
+            Self::Core(_) => FetchFailureKind::Final,
+            Self::HttpClient(WasiHttpError::TooSlow) => FetchFailureKind::Timeout,
+            #[cfg(not(target_os = "wasi"))]
+            Self::Http(_) => self.timeout_or_retryable(),
+            Self::Routing(_)
+            | Self::HttpClient(_)
+            | Self::HttpStatus(_)
+            | Self::HttpRetryLater { .. }
+            | Self::Bitswap(_)
+            | Self::BitswapPeerFailures { .. } => self.timeout_or_retryable(),
+        }
+    }
+
+    fn timeout_or_retryable(&self) -> FetchFailureKind {
+        let message = self.to_string().to_ascii_lowercase();
+        if message.contains("timed out") || message.contains("timeout") {
+            FetchFailureKind::Timeout
+        } else {
+            FetchFailureKind::Retryable
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, RetrievalError>;
@@ -440,10 +567,11 @@ pub struct HttpRetriever {
     routing: ProviderRoutingClient,
     store: SqliteBlockStore,
     bitswap: Arc<tokio::sync::Mutex<Option<SharedBitswapClient>>>,
-    inflight: Arc<tokio::sync::Mutex<HashMap<(BlockPartition, Cid), SharedBlockFetch>>>,
+    inflight: InflightFetches,
     successful_bitswap_peers: Arc<tokio::sync::Mutex<HashMap<PeerId, SuccessfulBitswapPeer>>>,
     http_provider_scores: Arc<tokio::sync::Mutex<HashMap<String, HttpProviderScore>>>,
     set_aside: SetAside,
+    messages: MessageRoom,
     receiving: Receiving,
     asking: Asking,
     bitswap_dnsaddr_cache: Arc<tokio::sync::Mutex<SharedDnsaddrCache>>,
@@ -452,10 +580,440 @@ pub struct HttpRetriever {
     single_http_bitswap_hedge_counts: Arc<tokio::sync::Mutex<HashMap<String, usize>>>,
     http_provider_fetch_limiter: Arc<tokio::sync::Semaphore>,
     http_provider_fetch_limit: usize,
+    site_sessions: Arc<std::sync::Mutex<SiteSessions>>,
+    openings: Openings,
+    /// A test sets how long an HTTP provider may be silent before it is late, instead of waiting
+    /// the seconds a real one gets.
+    #[cfg(test)]
+    http_provider_late_after_override: Option<Duration>,
+    /// A test sets the longest silence of an HTTP provider request, and the longest a request may
+    /// take in all, in place of the 20 seconds and the two minutes of a real one.
+    #[cfg(test)]
+    http_provider_max_silence_override: Option<Duration>,
+    #[cfg(test)]
+    http_provider_request_ceiling_override: Option<Duration>,
+    /// A test sets how long a session request may go unanswered before it is checked, and the gap
+    /// after a check that changed nothing, in place of `SITE_SESSION_SLOW_AFTER` and
+    /// `SITE_SESSION_CHECK_GAP`.
+    #[cfg(test)]
+    site_session_slow_after_override: Option<Duration>,
+    #[cfg(test)]
+    site_session_check_gap_override: Option<Duration>,
+    /// A test makes every HTTP provider read go through the client the WASI build ships, which a
+    /// native build otherwise leaves to reqwest: a 404 is `HttpStatus` there, not a reqwest error.
+    #[cfg(test)]
+    http_provider_reads_with_wasi_client: bool,
+    /// The bases an HTTP provider request asked to go on a connection of its own, in order: the
+    /// native client has no connection to choose, so a test reads the choice here.
+    #[cfg(test)]
+    new_connection_requests: Arc<std::sync::Mutex<Vec<Url>>>,
 }
 
 type SharedBlockFetch = Shared<BoxFuture<'static, Arc<SharedBlockFetchResult>>>;
-type SharedBlockFetchResult = std::result::Result<(Block, RetrievalSource), String>;
+type SharedBlockFetchResult =
+    std::result::Result<(Block, RetrievalSource), (FetchFailureKind, String)>;
+
+/// The fetches in progress, one per partition and block, which a request for the same block
+/// joins. The lock is never held across an await, so the leader's guard can take it in `drop`.
+type InflightFetches = Arc<std::sync::Mutex<HashMap<(BlockPartition, Cid), SharedBlockFetch>>>;
+
+/// What a request for a block does about the fetches in progress.
+enum InflightPart {
+    /// Wait for the fetch another request leads.
+    Join(SharedBlockFetch),
+    /// Lead a fetch the others may join; the count is the fetches in progress, this one included.
+    Lead(SharedBlockFetch, usize),
+    /// So many fetches are in progress that this one is neither joined nor joinable.
+    Alone,
+}
+
+/// Removes the leader's entry from the in-flight map when the task that drives its fetch ends,
+/// however it ends, a panic included. An entry left behind would have the next request for the
+/// block join a fetch nobody drives, or one that already failed, and read that failure until the
+/// node restarted. The entry goes only if it is still this leader's own fetch.
+struct InflightLeader {
+    map: InflightFetches,
+    key: (BlockPartition, Cid),
+    fetch: SharedBlockFetch,
+}
+
+impl Drop for InflightLeader {
+    fn drop(&mut self) {
+        let mut map = match self.map.lock() {
+            Ok(map) => map,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if map
+            .get(&self.key)
+            .is_some_and(|entry| entry.ptr_eq(&self.fetch))
+        {
+            map.remove(&self.key);
+        }
+    }
+}
+
+/// The HTTP providers that served the blocks of each site, so that a site's next block is asked of
+/// them before any provider lookup: a site is hundreds of blocks held by the same few providers, and
+/// a lookup per block would find those providers again every time.
+///
+/// A session belongs to one keyed partition, the key a site's requests carry, and no session crosses
+/// to another: a provider is asked first only for the blocks of a partition it served a block of,
+/// though another partition's own lookup may name it. What a session provider learns is the whole
+/// read set of the site until the session ends: it is asked for every later block read under the
+/// site's key, those it never announced as well, and the lookup services see fewer of the site's
+/// CIDs in return. A `Shared` or `Discard` partition has no session. The session unused the longest
+/// is dropped past `MAX_SITE_SESSIONS`, one no request touched for `SITE_SESSION_IDLE_TTL` is
+/// forgotten, and a session remembers `MAX_SITE_SESSION_PROVIDERS` providers.
+///
+/// A provider stays while it serves: the third miss in a row (a 404, a request the lookup beat when
+/// it was late) takes it out, and so does the third lost check in a row, a check being the lookup
+/// started beside one of its requests that is slow in total (`SITE_SESSION_SLOW_AFTER`). A provider
+/// has one check at a time, and after a check that did not beat it the next waits for a gap that
+/// doubles up to `SITE_SESSION_CHECK_GAP_MAX`; a block it serves unchecked ends its run of misses and
+/// changes neither the run of lost checks nor the gap. The lock around it is never held across an
+/// await, and every method takes the time as an argument so that the bounds can be tested.
+#[derive(Default)]
+struct SiteSessions {
+    by_partition: HashMap<Arc<str>, SiteSession>,
+    /// Counts the blocks served, to tell which provider served last.
+    served_count: u64,
+}
+
+struct SiteSession {
+    last_used: Instant,
+    providers: Vec<SiteSessionProvider>,
+}
+
+/// The clock a check's gap is counted on: the one `tokio::time` sleeps on, so that waiting for the
+/// end of a gap and the time it ends at agree.
+type TimerInstant = tokio::time::Instant;
+
+struct SiteSessionProvider {
+    base: Url,
+    blocks_served: u64,
+    last_served: u64,
+    misses_in_a_row: u32,
+    /// Held by the request being checked, so that a provider has one check at a time. The requests
+    /// waiting for their turn queue on it, first come first served.
+    check_turn: Arc<tokio::sync::Semaphore>,
+    /// Checks the lookup won with a block from another source, one after another. Only another
+    /// check ends the run: a block served unchecked, of which sixteen finish beside each check,
+    /// does not, or a slow provider would never leave.
+    checks_lost_in_a_row: u32,
+    /// Checks that left the provider as it was, one after another; they set the gap.
+    checks_kept_in_a_row: u32,
+    /// The earliest time the next check may start; `None` when it may start at once.
+    next_check_at: Option<TimerInstant>,
+}
+
+impl SiteSessionProvider {
+    fn new(base: Url, served: u64) -> Self {
+        Self {
+            base,
+            blocks_served: 1,
+            last_served: served,
+            misses_in_a_row: 0,
+            check_turn: Arc::new(tokio::sync::Semaphore::new(1)),
+            checks_lost_in_a_row: 0,
+            checks_kept_in_a_row: 0,
+            next_check_at: None,
+        }
+    }
+}
+
+/// How a check of a session provider ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlowCheckOutcome {
+    /// The lookup brought the block from another source while the session request was unanswered.
+    Lost,
+    /// The session request answered first, or the lookup's block came from the session provider
+    /// itself, or the lookup found nothing: there is nothing to hold against the provider.
+    Kept,
+}
+
+/// How long after a check the next may start, once `kept_in_a_row` checks in a row left the
+/// provider as it was: none for none, then `first`, doubling each time, never over `max`.
+fn site_session_check_gap(kept_in_a_row: u32, first: Duration, max: Duration) -> Duration {
+    let Some(doublings) = kept_in_a_row.checked_sub(1) else {
+        return Duration::ZERO;
+    };
+    first
+        .saturating_mul(2u32.saturating_pow(doublings.min(31)))
+        .min(max)
+}
+
+impl SiteSessions {
+    fn forget_idle(&mut self, now: Instant) {
+        self.by_partition.retain(|_, session| {
+            now.saturating_duration_since(session.last_used) <= SITE_SESSION_IDLE_TTL
+        });
+    }
+
+    /// `base` served a block of the site `key`: it joins the session, or its count rises and its
+    /// run of misses ends.
+    fn record_served(&mut self, key: &Arc<str>, base: &Url, now: Instant) {
+        self.forget_idle(now);
+        self.served_count += 1;
+        let served = self.served_count;
+        if !self.by_partition.contains_key(key) && self.by_partition.len() >= MAX_SITE_SESSIONS {
+            let unused_longest = self
+                .by_partition
+                .iter()
+                .min_by_key(|(_, session)| session.last_used)
+                .map(|(key, _)| key.clone());
+            if let Some(unused_longest) = unused_longest {
+                self.by_partition.remove(&unused_longest);
+            }
+        }
+        let session = self
+            .by_partition
+            .entry(key.clone())
+            .or_insert_with(|| SiteSession {
+                last_used: now,
+                providers: Vec::new(),
+            });
+        session.last_used = now;
+        if let Some(provider) = session
+            .providers
+            .iter_mut()
+            .find(|provider| provider.base == *base)
+        {
+            provider.blocks_served += 1;
+            provider.last_served = served;
+            provider.misses_in_a_row = 0;
+            return;
+        }
+        if session.providers.len() >= MAX_SITE_SESSION_PROVIDERS {
+            let fewest = session
+                .providers
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, provider)| (provider.blocks_served, provider.last_served))
+                .map(|(index, _)| index);
+            if let Some(fewest) = fewest {
+                session.providers.remove(fewest);
+            }
+        }
+        session
+            .providers
+            .push(SiteSessionProvider::new(base.clone(), served));
+    }
+
+    /// The providers to ask for the next block of the site `key`, best first: the one that served
+    /// the most blocks, then the one that served last.
+    fn ranked_providers(&mut self, key: &Arc<str>, now: Instant) -> Vec<Url> {
+        self.forget_idle(now);
+        let Some(session) = self.by_partition.get_mut(key) else {
+            return Vec::new();
+        };
+        session.last_used = now;
+        let mut ranked = session.providers.iter().collect::<Vec<_>>();
+        ranked.sort_by(|a, b| {
+            b.blocks_served
+                .cmp(&a.blocks_served)
+                .then_with(|| b.last_served.cmp(&a.last_served))
+        });
+        ranked
+            .into_iter()
+            .map(|provider| provider.base.clone())
+            .collect()
+    }
+
+    /// `base` did not give the block it was asked for and is no worse for it: the third miss in a
+    /// row takes it out of the session.
+    fn record_miss(&mut self, key: &Arc<str>, base: &Url) {
+        let Some(session) = self.by_partition.get_mut(key) else {
+            return;
+        };
+        let Some(provider) = session
+            .providers
+            .iter_mut()
+            .find(|provider| provider.base == *base)
+        else {
+            return;
+        };
+        provider.misses_in_a_row += 1;
+        if provider.misses_in_a_row >= SITE_SESSION_MISSES_BEFORE_LEAVING {
+            self.remove_provider(key, base);
+        }
+    }
+
+    /// Takes `base` out of the session of `key`, which ends with its last provider.
+    fn remove_provider(&mut self, key: &Arc<str>, base: &Url) {
+        let Some(session) = self.by_partition.get_mut(key) else {
+            return;
+        };
+        session.providers.retain(|provider| provider.base != *base);
+        if session.providers.is_empty() {
+            self.by_partition.remove(key);
+        }
+    }
+
+    fn provider(&self, key: &Arc<str>, base: &Url) -> Option<&SiteSessionProvider> {
+        self.by_partition
+            .get(key)?
+            .providers
+            .iter()
+            .find(|provider| provider.base == *base)
+    }
+
+    /// The turn to check the requests of `base`, which is in the session of `key`; `None` when it
+    /// is not (it left).
+    fn check_turn(&self, key: &Arc<str>, base: &Url) -> Option<Arc<tokio::sync::Semaphore>> {
+        self.provider(key, base)
+            .map(|provider| provider.check_turn.clone())
+    }
+
+    /// When the next check of `base` may start: `None` when `base` is not in the session of `key`,
+    /// `Some(None)` when it may start at once.
+    fn next_check_at(&self, key: &Arc<str>, base: &Url) -> Option<Option<TimerInstant>> {
+        self.provider(key, base)
+            .map(|provider| provider.next_check_at)
+    }
+
+    /// A check of `base` ended at `now`. A lost one adds to the run of lost checks and lets the next
+    /// start at once; the third in a row takes the provider out. One that left the provider as it
+    /// was ends that run and puts the next check off by a gap that doubles with each such check in
+    /// a row, from `first_gap` to `SITE_SESSION_CHECK_GAP_MAX`. A check that is dropped before it
+    /// ends records nothing, so this is called only for one that did.
+    fn record_check(
+        &mut self,
+        key: &Arc<str>,
+        base: &Url,
+        outcome: SlowCheckOutcome,
+        now: TimerInstant,
+        first_gap: Duration,
+    ) {
+        let Some(session) = self.by_partition.get_mut(key) else {
+            return;
+        };
+        let Some(provider) = session
+            .providers
+            .iter_mut()
+            .find(|provider| provider.base == *base)
+        else {
+            return;
+        };
+        match outcome {
+            SlowCheckOutcome::Lost => {
+                provider.checks_lost_in_a_row += 1;
+                provider.checks_kept_in_a_row = 0;
+                provider.next_check_at = None;
+                if provider.checks_lost_in_a_row >= SITE_SESSION_MISSES_BEFORE_LEAVING {
+                    self.remove_provider(key, base);
+                }
+            }
+            SlowCheckOutcome::Kept => {
+                provider.checks_lost_in_a_row = 0;
+                provider.checks_kept_in_a_row = provider.checks_kept_in_a_row.saturating_add(1);
+                provider.next_check_at = Some(
+                    now + site_session_check_gap(
+                        provider.checks_kept_in_a_row,
+                        first_gap,
+                        SITE_SESSION_CHECK_GAP_MAX,
+                    ),
+                );
+            }
+        }
+    }
+}
+
+/// What a session request that is neither answered nor silent leaves to do.
+enum SessionRequestEarly {
+    /// The request ended.
+    Answered(Result<Block>),
+    /// Nothing of its answer arrived for its late time.
+    Late,
+    /// It has been slow in total, and the wait for its turn to be checked ended.
+    Turn(SiteSessionCheckTurn),
+}
+
+/// How a slow session request's wait for its turn to be checked ended.
+enum SiteSessionCheckTurn {
+    /// It is the request's turn; the permit is the provider's turn, held until the check ends.
+    Granted(tokio::sync::OwnedSemaphorePermit),
+    /// The provider left the session, or is skipped now: there is nothing to check.
+    ProviderGone,
+}
+
+/// Why a check of a session provider ended.
+#[derive(Clone, Copy)]
+enum SlowCheckEnd {
+    /// The lookup brought the block from another source.
+    Lost,
+    SessionRequestAnswered,
+    /// The lookup's block came from the session provider itself, on the duplicate request.
+    LookupServedBySessionProvider,
+    /// The lookup found the block in the store: it arrived while the lookup ran, most likely
+    /// from the session request itself, which stores a block before it returns it.
+    LookupFoundBlockStored,
+    LookupFailed,
+}
+
+impl SlowCheckEnd {
+    fn outcome(self) -> SlowCheckOutcome {
+        match self {
+            Self::Lost => SlowCheckOutcome::Lost,
+            Self::SessionRequestAnswered
+            | Self::LookupServedBySessionProvider
+            | Self::LookupFoundBlockStored
+            | Self::LookupFailed => SlowCheckOutcome::Kept,
+        }
+    }
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Lost => "lookup_block_from_another_source",
+            Self::SessionRequestAnswered => "session_request_answered_first",
+            Self::LookupServedBySessionProvider => "lookup_block_from_session_provider",
+            Self::LookupFoundBlockStored => "lookup_block_already_stored",
+            Self::LookupFailed => "lookup_failed",
+        }
+    }
+}
+
+/// How a check ends when its lookup brought a block of `source`: lost only when a source other than
+/// the session provider, and other than the store the block may have just reached, brought it.
+fn slow_check_end_for_lookup_block(
+    source: RetrievalSource,
+    served_by_session_provider: bool,
+) -> SlowCheckEnd {
+    if served_by_session_provider {
+        SlowCheckEnd::LookupServedBySessionProvider
+    } else if source == RetrievalSource::Cache {
+        SlowCheckEnd::LookupFoundBlockStored
+    } else {
+        SlowCheckEnd::Lost
+    }
+}
+
+/// Whether the block a lookup returned was served by the HTTP provider `base` (on a request of
+/// the lookup's own, the duplicate of the session's), which the lookup said in `served_by`.
+fn lookup_block_came_from(
+    source: RetrievalSource,
+    served_by: &std::sync::Mutex<Option<Url>>,
+    base: &Url,
+) -> bool {
+    if source != RetrievalSource::HttpProvider {
+        return false;
+    }
+    let served = served_by
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    let key = http_provider_score_key(base);
+    key.is_some() && served.as_ref().and_then(http_provider_score_key) == key
+}
+
+/// What a session provider's answer leaves to do for the block.
+enum SiteSessionSettled {
+    /// The provider served the verified block.
+    Block(Block),
+    /// The provider has no block to give: the lookup has to find one.
+    Lookup,
+    /// This node's own failure, which asking another provider cannot mend.
+    Failed(RetrievalError),
+}
 
 #[derive(Clone, Copy)]
 struct MissingBlockRange {
@@ -470,6 +1028,11 @@ pub struct RetrievalRequestContext {
     gateway_subresource: bool,
     top_level_path: Option<String>,
     zero_http_post_lookup_shortcut_timeout: bool,
+    /// The caller waits for the block and asks again if it fails (a pin), so a peer or
+    /// server that rests is still asked: the rest is for a page that cannot wait, and for a
+    /// pin it would turn one slow answer into "no provider has this block" for every block
+    /// after it.
+    patient: bool,
 }
 
 impl RetrievalRequestContext {
@@ -485,7 +1048,19 @@ impl RetrievalRequestContext {
             gateway_subresource: parent_request_id.is_some(),
             top_level_path,
             zero_http_post_lookup_shortcut_timeout: false,
+            patient: false,
         }
+    }
+
+    /// This request is one a caller waits on and repeats: temporary suppression of a peer or
+    /// provider does not apply to it.
+    pub fn patient(mut self) -> Self {
+        self.patient = true;
+        self
+    }
+
+    fn is_patient(&self) -> bool {
+        self.patient
     }
 
     pub fn gateway_subresource(&self) -> bool {
@@ -507,44 +1082,56 @@ impl RetrievalRequestContext {
 }
 
 tokio::task_local! {
-    static RETRIEVAL_REQUEST_CONTEXT: RetrievalRequestContext;
+    /// `None` is a request that came in with no context: a fetch led by such a request must run as it,
+    /// whoever polls it (see `fetch_block_uncached_coalesced`).
+    static RETRIEVAL_REQUEST_CONTEXT: Option<RetrievalRequestContext>;
 }
 
-/// The blocks an HTTP provider is sending now. A second transfer of one of
-/// them would only take bandwidth from the first.
+/// The blocks an HTTP provider is sending now, each with the marks of its
+/// transfers. A second transfer of one that is arriving would only take
+/// bandwidth from the first.
 #[derive(Clone, Default)]
 struct Receiving {
-    blocks: Arc<std::sync::Mutex<HashMap<Cid, usize>>>,
+    blocks: Arc<std::sync::Mutex<HashMap<Cid, Vec<ProgressMark>>>>,
 }
 
 impl Receiving {
-    fn blocks(&self) -> std::sync::MutexGuard<'_, HashMap<Cid, usize>> {
+    fn blocks(&self) -> std::sync::MutexGuard<'_, HashMap<Cid, Vec<ProgressMark>>> {
         self.blocks
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn start(&self, cid: Cid) -> ReceivingGuard {
-        *self.blocks().entry(cid).or_default() += 1;
+    fn start(&self, cid: Cid, progress: &ProgressMark) -> ReceivingGuard {
+        self.blocks().entry(cid).or_default().push(progress.clone());
         ReceivingGuard {
             receiving: self.clone(),
             cid,
+            progress: progress.clone(),
         }
     }
 
-    fn contains(&self, cid: &Cid) -> bool {
-        self.blocks().contains_key(cid)
+    /// Whether the block is arriving: some of it came in lately. A transfer
+    /// that stands still is no reason to wait for it.
+    fn is_moving(&self, cid: &Cid) -> bool {
+        self.blocks().get(cid).is_some_and(|transfers| {
+            transfers
+                .iter()
+                .any(|progress| progress.still_for() < HTTP_PROVIDER_HEDGE_AFTER)
+        })
     }
 }
 
-/// The requests under way, so that a server is never asked for a block it is
+/// The requests under way, so that a server is not asked for a block it is
 /// still being asked for: whoever comes second waits, then reads the store.
+/// The one exception is the duplicate of a request that is late, which has a
+/// turn of its own: a server is asked for a block twice at once at the most.
 #[derive(Clone, Default)]
 struct Asking {
     turns: Arc<std::sync::Mutex<HashMap<AskKey, std::sync::Weak<tokio::sync::Mutex<()>>>>>,
 }
 
-type AskKey = (BlockPartition, Cid, Option<String>, Option<u16>);
+type AskKey = (BlockPartition, Cid, Option<String>, Option<u16>, bool);
 
 impl Asking {
     fn turn(
@@ -552,12 +1139,14 @@ impl Asking {
         partition: &BlockPartition,
         cid: Cid,
         base: &Url,
+        duplicate: bool,
     ) -> Arc<tokio::sync::Mutex<()>> {
         let key = (
             partition.clone(),
             cid,
             base.host_str().map(str::to_owned),
             base.port(),
+            duplicate,
         );
         let mut turns = self
             .turns
@@ -576,14 +1165,17 @@ impl Asking {
 struct ReceivingGuard {
     receiving: Receiving,
     cid: Cid,
+    progress: ProgressMark,
 }
 
 impl Drop for ReceivingGuard {
     fn drop(&mut self) {
         let mut blocks = self.receiving.blocks();
-        if let Some(count) = blocks.get_mut(&self.cid) {
-            *count -= 1;
-            if *count == 0 {
+        if let Some(transfers) = blocks.get_mut(&self.cid) {
+            if let Some(this) = transfers.iter().position(|it| it.is_same_as(&self.progress)) {
+                transfers.swap_remove(this);
+            }
+            if transfers.is_empty() {
                 blocks.remove(&self.cid);
             }
         }
@@ -594,8 +1186,12 @@ impl Drop for ReceivingGuard {
 /// are resting, and the earliest time asking again could help.
 struct NetworkAsk {
     include_resting: bool,
+    /// The block opens a site: a person waits for it, and for nothing else.
+    opening: bool,
     /// Every lookup of the request has ended by then.
     lookup_by: Instant,
+    /// How long the lookup took, once it has answered.
+    lookup_took: std::sync::OnceLock<Duration>,
     ask_again_at: std::sync::Mutex<Option<Instant>>,
     /// The providers that directories named after the lookup had returned.
     later: Arc<tokio::sync::watch::Sender<Vec<Provider>>>,
@@ -607,10 +1203,12 @@ struct NetworkAsk {
 }
 
 impl NetworkAsk {
-    fn new(include_resting: bool, lookup_by: Instant) -> Self {
+    fn new(include_resting: bool, opening: bool, lookup_by: Instant) -> Self {
         Self {
             include_resting,
+            opening,
             lookup_by,
+            lookup_took: Default::default(),
             ask_again_at: std::sync::Mutex::new(None),
             later: Default::default(),
             listening: Default::default(),
@@ -629,29 +1227,71 @@ impl NetworkAsk {
 tokio::task_local! {
     static NETWORK_ASK: Arc<NetworkAsk>;
     /// The attempts racing for one block and which of them this is.
-    static RACE: (FirstHeaders, usize);
+    static RACE: (FirstHeaders, Attempt);
+    /// The same for the request to a site's provider and the lookup beside it.
+    static SITE_RACE: (FirstHeaders, Attempt);
 }
 
 /// Which attempt of a race was first to be sent a block's headers.
-type FirstHeaders = Arc<tokio::sync::watch::Sender<Option<usize>>>;
+type FirstHeaders = Arc<tokio::sync::watch::Sender<Option<Attempt>>>;
 
-/// Tells the race this attempt belongs to, if any, that its block is coming.
+/// One attempt of a race: the provider's place among those that race, and which
+/// of the requests to that provider it is.
+type Attempt = (usize, usize);
+
+/// The attempts of a `SITE_RACE`.
+const TO_SITE_PROVIDER: Attempt = (0, 0);
+const THROUGH_LOOKUP: Attempt = (1, 0);
+
+/// Tells the races this attempt belongs to, if any, that its block is coming.
 fn headers_arrived() {
-    let _ = RACE.try_with(|(first, attempt)| {
-        first.send_if_modified(|winner| {
-            let claimed = winner.is_none();
-            if claimed {
-                *winner = Some(*attempt);
-            }
-            claimed
+    for race in [&RACE, &SITE_RACE] {
+        let _ = race.try_with(|(first, attempt)| {
+            first.send_if_modified(|winner| {
+                let claimed = winner.is_none();
+                if claimed {
+                    *winner = Some(*attempt);
+                }
+                claimed
+            });
         });
-    });
+    }
+}
+
+/// Completes when `attempt` was the first to be sent the block's headers.
+async fn first_was(first: &FirstHeaders, attempt: Attempt) {
+    let mut first_headers = first.subscribe();
+    let won = first_headers
+        .wait_for(|winner| *winner == Some(attempt))
+        .await
+        .is_ok();
+    if !won {
+        std::future::pending::<()>().await;
+    }
 }
 
 enum Raced {
     Answered(HttpProviderCandidateResult),
     /// Another attempt's headers came first.
     Dropped(usize, ScoredHttpProviderBase),
+}
+
+/// How an attempt runs beside the others: its request's own mark, and what is
+/// told when the request goes out.
+struct Racer {
+    attempt: Attempt,
+    progress: ProgressMark,
+    went_out: Option<oneshot::Sender<()>>,
+}
+
+impl Racer {
+    fn new(attempt: Attempt) -> Self {
+        Self {
+            attempt,
+            progress: ProgressMark::new(),
+            went_out: None,
+        }
+    }
 }
 
 /// Records that a server of the block being fetched failed, or was passed
@@ -666,40 +1306,118 @@ fn note_passing_failure(ask_again_at: Instant) {
     });
 }
 
+/// Whether the site's provider is asked though it rests: by a caller that waits and asks again, and
+/// by an ask made again after everybody had failed.
+fn asks_resting(context: &Option<RetrievalRequestContext>) -> bool {
+    let patient = context
+        .as_ref()
+        .is_some_and(RetrievalRequestContext::is_patient);
+    patient || asking_resting_servers()
+}
+
 fn asking_resting_servers() -> bool {
     NETWORK_ASK
         .try_with(|ask| ask.include_resting)
         .unwrap_or(false)
 }
 
-pub async fn with_retrieval_request_context<F>(
+// Neither is an `async fn`: the future they wrap is a whole request (very large), and an `async fn` would
+// hold it twice over, once as its argument and once inside the future it builds.
+pub fn with_retrieval_request_context<F>(
     context: RetrievalRequestContext,
     future: F,
-) -> F::Output
+) -> impl Future<Output = F::Output>
 where
     F: Future,
 {
-    RETRIEVAL_REQUEST_CONTEXT.scope(context, future).await
+    with_optional_retrieval_request_context(Some(context), future)
+}
+
+fn with_optional_retrieval_request_context<F>(
+    context: Option<RetrievalRequestContext>,
+    future: F,
+) -> impl Future<Output = F::Output>
+where
+    F: Future,
+{
+    RETRIEVAL_REQUEST_CONTEXT.scope(context, future)
 }
 
 fn current_retrieval_request_context() -> Option<RetrievalRequestContext> {
     RETRIEVAL_REQUEST_CONTEXT
         .try_with(|context| context.clone())
         .ok()
+        .flatten()
+}
+
+tokio::task_local! {
+    /// The HTTP provider that a site session found late for the block being fetched: the provider
+    /// lookup started beside its request, and a request the lookup sends to that provider is the
+    /// duplicate of the late one (`http_request_goes_on_new_connection`). A task-local, as the
+    /// request context above, because the requests are many calls below the late path.
+    static LATE_HTTP_PROVIDER: Url;
+}
+
+tokio::task_local! {
+    /// Where the lookup that runs beside a session request says which HTTP provider served its
+    /// block: the request that brought the block writes its provider here
+    /// (`note_lookup_http_server`), and the session path reads it to tell a block that came from
+    /// another source from one the session provider itself served on the lookup's duplicate
+    /// request. A task-local for the reason `LATE_HTTP_PROVIDER` is one.
+    static LOOKUP_HTTP_SERVER: Arc<std::sync::Mutex<Option<Url>>>;
+}
+
+/// Says, to the session path that runs the lookup it is in, that the HTTP provider `base` served
+/// the block. Nothing when no session path is waiting for the answer.
+fn note_lookup_http_server(base: &Url) {
+    let _ = LOOKUP_HTTP_SERVER.try_with(|served_by| {
+        *served_by
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(base.clone());
+    });
+}
+
+/// Whether a request for a block to the HTTP provider `base` goes on a connection of its own
+/// (`attempt_index` counts from 0 for the provider): a duplicate of a request to the same provider
+/// that is late. It would ride behind the late request on an HTTP/2 connection, and never be
+/// answered on one that died without closing. The duplicates are the self-hedge's second attempt
+/// and the lookup's request to the provider a site session found late.
+fn http_request_goes_on_new_connection(base: &Url, attempt_index: usize) -> bool {
+    if attempt_index > 0 {
+        return true;
+    }
+    let Some(key) = http_provider_score_key(base) else {
+        return false;
+    };
+    LATE_HTTP_PROVIDER
+        .try_with(|late| http_provider_score_key(late).as_deref() == Some(key.as_str()))
+        .unwrap_or(false)
+}
+
+/// Whether the request being served is patient (see `RetrievalRequestContext::patient`).
+fn current_request_is_patient() -> bool {
+    RETRIEVAL_REQUEST_CONTEXT
+        .try_with(|context| {
+            context
+                .as_ref()
+                .is_some_and(RetrievalRequestContext::is_patient)
+        })
+        .unwrap_or(false)
 }
 
 impl HttpRetriever {
     pub fn new(routing: impl Into<ProviderRoutingClient>, store: SqliteBlockStore) -> Self {
         let http_provider_fetch_limit = max_concurrent_http_provider_fetches();
         Self {
-            client: timeout_http_client(HTTP_PROVIDER_SILENCE),
+            client: connect_timeout_http_client(HTTP_PROVIDER_SILENCE),
             routing: routing.into(),
             store,
             bitswap: Arc::new(tokio::sync::Mutex::new(None)),
-            inflight: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            inflight: Arc::new(std::sync::Mutex::new(HashMap::new())),
             successful_bitswap_peers: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             http_provider_scores: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             set_aside: SetAside::default(),
+            messages: MessageRoom::default(),
             receiving: Receiving::default(),
             asking: Asking::default(),
             bitswap_dnsaddr_cache: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -712,6 +1430,22 @@ impl HttpRetriever {
                 http_provider_fetch_limit,
             )),
             http_provider_fetch_limit,
+            site_sessions: Arc::new(std::sync::Mutex::new(SiteSessions::default())),
+            openings: Openings::default(),
+            #[cfg(test)]
+            http_provider_late_after_override: None,
+            #[cfg(test)]
+            http_provider_max_silence_override: None,
+            #[cfg(test)]
+            http_provider_request_ceiling_override: None,
+            #[cfg(test)]
+            site_session_slow_after_override: None,
+            #[cfg(test)]
+            site_session_check_gap_override: None,
+            #[cfg(test)]
+            http_provider_reads_with_wasi_client: false,
+            #[cfg(test)]
+            new_connection_requests: Arc::new(std::sync::Mutex::new(Vec::new())),
         }
     }
 
@@ -740,9 +1474,11 @@ impl HttpRetriever {
         cid: &Cid,
         context: Option<RetrievalRequestContext>,
     ) -> Result<(Block, RetrievalSource)> {
+        refuse_unverifiable_hash(cid)?;
         let fetch_started = Instant::now();
         let cache_started = Instant::now();
         if let Some(block) = self.store.get(cid)? {
+            self.openings.block_came(self.store.partition());
             tracing::info!(
                 phase = "block_store_get",
                 cid = %cid,
@@ -790,10 +1526,41 @@ impl HttpRetriever {
                 .await;
         }
         let inflight_key = (partition, cid);
-        let mut inflight = self.inflight.lock().await;
-        if let Some(fetch) = inflight.get(&inflight_key).cloned() {
-            drop(inflight);
-            return tokio::select! {
+        // One lock decides this request's part: join a fetch in progress, lead a new one, or, past
+        // the limit, fetch alone. The lock ends before any await.
+        let part = {
+            let mut inflight = self.lock_inflight();
+            if let Some(fetch) = inflight.get(&inflight_key).cloned() {
+                InflightPart::Join(fetch)
+            } else if inflight.len() >= MAX_INFLIGHT_BLOCK_FETCHES {
+                InflightPart::Alone
+            } else {
+                let retriever = self.clone();
+                let leader_context = context.clone();
+                // Whoever polls a shared fetch, a page read that joined it included, runs it as the
+                // leader asked for it: the marks it sets and the patience it has are the leader's,
+                // never the poller's.
+                let leader_scope = current_retrieval_request_context();
+                // The fetch is boxed before it is wrapped: it is a very large future, and a debug build
+                // keeps a copy of it on the stack for every move it goes through.
+                let leading = async move {
+                    Arc::new(
+                        retriever
+                            .fetch_block_uncached_with_source(&cid, leader_context, wait_started)
+                            .await
+                            .map_err(|err| (err.kind(), err.to_string())),
+                    )
+                }
+                .boxed();
+                let fetch = with_optional_retrieval_request_context(leader_scope, leading)
+                    .boxed()
+                    .shared();
+                inflight.insert(inflight_key.clone(), fetch.clone());
+                InflightPart::Lead(fetch, inflight.len())
+            }
+        };
+        match part {
+            InflightPart::Join(fetch) => tokio::select! {
                 result = fetch => {
                     tracing::info!(
                         phase = "block_fetch_coalesced",
@@ -806,7 +1573,7 @@ impl HttpRetriever {
                 }
                 _ = async {
                     tokio::time::sleep(BLOCK_FETCH_COALESCE_HEDGE_AFTER).await;
-                    while self.receiving.contains(&cid) {
+                    while self.receiving.is_moving(&cid) {
                         tokio::time::sleep(Duration::from_secs(1)).await;
                     }
                 } => {
@@ -820,65 +1587,165 @@ impl HttpRetriever {
                     self.fetch_block_uncached_with_source(&cid, context, wait_started)
                         .await
                 }
-            };
-        }
-
-        if inflight.len() >= MAX_INFLIGHT_BLOCK_FETCHES {
-            drop(inflight);
-            tracing::info!(
-                phase = "block_fetch_coalesced",
-                cid = %cid,
-                leader = true,
-                bypassed = true,
-                inflight_count = MAX_INFLIGHT_BLOCK_FETCHES,
-                elapsed_ms = wait_started.elapsed().as_millis()
-            );
-            return self
-                .fetch_block_uncached_with_source(&cid, context, wait_started)
-                .await;
-        }
-
-        let retriever = self.clone();
-        let inflight_map = self.inflight.clone();
-        let task_context = current_retrieval_request_context();
-        let fetch = async move {
-            Arc::new(
-                retriever
-                    .fetch_block_uncached_with_source(&cid, context, wait_started)
+            },
+            InflightPart::Alone => {
+                tracing::info!(
+                    phase = "block_fetch_coalesced",
+                    cid = %cid,
+                    leader = true,
+                    bypassed = true,
+                    inflight_count = MAX_INFLIGHT_BLOCK_FETCHES,
+                    elapsed_ms = wait_started.elapsed().as_millis()
+                );
+                self.fetch_block_uncached_with_source(&cid, context, wait_started)
                     .await
-                    .map_err(|err| err.to_string()),
-            )
+            }
+            InflightPart::Lead(fetch, inflight_count) => {
+                let leader = InflightLeader {
+                    map: self.inflight.clone(),
+                    key: inflight_key,
+                    fetch: fetch.clone(),
+                };
+                // A task of its own: a caller that goes away does not stop a block
+                // that is on its way, so asking again finds it, or joins it.
+                let task = async move {
+                    let result = fetch.await;
+                    drop(leader);
+                    result
+                }
+                .in_current_span();
+                let result = tokio::spawn(task)
+                    .await
+                    .map_err(|err| RetrievalError::Bitswap(format!("block fetch stopped: {err}")))?;
+                tracing::info!(
+                    phase = "block_fetch_coalesced",
+                    cid = %cid,
+                    leader = true,
+                    bypassed = false,
+                    inflight_count,
+                    elapsed_ms = wait_started.elapsed().as_millis()
+                );
+                shared_block_fetch_result(result)
+            }
         }
-        .boxed()
-        .shared();
-        inflight.insert(inflight_key.clone(), fetch.clone());
-        let inflight_count = inflight.len();
-        drop(inflight);
+    }
 
-        // A task of its own: a caller that goes away does not stop a block
-        // that is on its way, so asking again finds it, or joins it.
-        let task = async move {
-            let result = fetch.await;
-            inflight_map.lock().await.remove(&inflight_key);
-            result
+    fn lock_inflight(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<(BlockPartition, Cid), SharedBlockFetch>> {
+        self.inflight
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn lock_site_sessions(&self) -> std::sync::MutexGuard<'_, SiteSessions> {
+        self.site_sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The key of this retriever's site session: the key of its partition. A partition that is
+    /// shared, or keeps nothing, has none.
+    fn site_session_key(&self) -> Option<Arc<str>> {
+        match self.store.partition() {
+            BlockPartition::Keyed(key) => Some(key.clone()),
+            BlockPartition::Shared | BlockPartition::Discard => None,
         }
-        .in_current_span();
-        let task = match task_context {
-            Some(context) => tokio::spawn(with_retrieval_request_context(context, task)),
-            None => tokio::spawn(task),
-        };
-        let result = task
-            .await
-            .map_err(|err| RetrievalError::Bitswap(format!("block fetch stopped: {err}")))?;
-        tracing::info!(
-            phase = "block_fetch_coalesced",
-            cid = %cid,
-            leader = true,
-            bypassed = false,
-            inflight_count,
-            elapsed_ms = wait_started.elapsed().as_millis()
-        );
-        shared_block_fetch_result(result)
+    }
+
+    /// Notes that the HTTP provider `base` served a block of this retriever's site.
+    fn record_site_session_hit(&self, base: &Url) {
+        if let Some(key) = self.site_session_key() {
+            self.lock_site_sessions()
+                .record_served(&key, base, Instant::now());
+        }
+    }
+
+    /// The session provider a block of this retriever's site is asked of first: the best of those
+    /// that served the site's blocks and that a request of this kind does not leave out.
+    fn site_session_provider_for_fetch(&self, patient: bool) -> Option<(Arc<str>, Url)> {
+        let key = self.site_session_key()?;
+        let ranked = self
+            .lock_site_sessions()
+            .ranked_providers(&key, Instant::now());
+        let base = ranked
+            .into_iter()
+            .find(|base| !self.passes_over(base.as_str(), patient))?;
+        Some((key, base))
+    }
+
+    /// How long the HTTP provider `base` may send nothing before a second source is started beside
+    /// it (see `late`): a few times that provider's usual time, within bounds.
+    async fn http_provider_late_after(&self, base: &Url) -> Duration {
+        #[cfg(test)]
+        if let Some(late_after) = self.http_provider_late_after_override {
+            return late_after;
+        }
+        let usual = self.http_provider_usual_elapsed(base).await;
+        http_provider_late_after_for_usual_elapsed(usual)
+    }
+
+    /// `HTTP_PROVIDER_STALLED_AFTER`, or the late time a test sets.
+    fn http_provider_stalled_after(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(late_after) = self.http_provider_late_after_override {
+            return late_after;
+        }
+        HTTP_PROVIDER_STALLED_AFTER
+    }
+
+    /// `HTTP_PROVIDER_SILENCE`, or what a test sets.
+    fn http_provider_max_silence(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(max_silence) = self.http_provider_max_silence_override {
+            return max_silence;
+        }
+        HTTP_PROVIDER_SILENCE
+    }
+
+    /// `HTTP_PROVIDER_HARD_LIMIT`, or what a test sets.
+    fn http_provider_request_ceiling(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(ceiling) = self.http_provider_request_ceiling_override {
+            return ceiling;
+        }
+        HTTP_PROVIDER_HARD_LIMIT
+    }
+
+    /// How long the first request for a block to the one HTTP provider `base` may be silent
+    /// before a duplicate goes out on a new connection: what `ORIVON_IPFS_SINGLE_HTTP_SELF_HEDGE_AFTER_MS`
+    /// sets, else the provider's late time, so that a provider answering in its usual time is
+    /// never sent two requests.
+    async fn single_http_provider_self_hedge_after(&self, base: &Url) -> Duration {
+        self.single_http_provider_self_hedge_after_with(
+            base,
+            std::env::var_os(SINGLE_HTTP_SELF_HEDGE_AFTER_MS_ENV).as_deref(),
+        )
+        .await
+    }
+
+    async fn single_http_provider_self_hedge_after_with(
+        &self,
+        base: &Url,
+        override_ms: Option<&std::ffi::OsStr>,
+    ) -> Duration {
+        match single_http_provider_self_hedge_after_override(override_ms) {
+            Some(after) => after,
+            None => self.http_provider_late_after(base).await,
+        }
+    }
+
+    /// The time `base` usually takes to serve a block, from its score; `None` when it has none.
+    async fn http_provider_usual_elapsed(&self, base: &Url) -> Option<Duration> {
+        if !http_provider_scoring_enabled() {
+            return None;
+        }
+        let key = http_provider_score_key(base)?;
+        let scores = self.http_provider_scores.lock().await;
+        scores
+            .get(&key)
+            .filter(|score| score.last_seen.elapsed() <= HTTP_PROVIDER_SCORE_TTL)
+            .map(|score| score.ewma_elapsed)
     }
 
     /// Asks the network, and waits out a short outage inside the request: a
@@ -892,7 +1759,9 @@ impl HttpRetriever {
         started: Instant,
     ) -> Result<(Block, RetrievalSource)> {
         let mut pause = FIRST_OUTAGE_PAUSE;
-        let mut ask = Arc::new(NetworkAsk::new(false, started + LOOKUPS_WITHIN));
+        let opening = self.openings.begin(self.store.partition());
+        let opens = opening.is_some();
+        let mut ask = Arc::new(NetworkAsk::new(false, opens, started + LOOKUPS_WITHIN));
         let mut lookup_repeated = false;
         let mut cut_short = false;
         let mut result = NETWORK_ASK
@@ -901,6 +1770,7 @@ impl HttpRetriever {
         loop {
             let err = match result {
                 Ok(fetched) => {
+                    self.openings.block_came(self.store.partition());
                     self.routing.no_longer_needed(cid);
                     return Ok(fetched);
                 }
@@ -939,7 +1809,7 @@ impl HttpRetriever {
             if let Some(block) = self.recheck_block_store(cid)? {
                 return Ok((block, RetrievalSource::Cache));
             }
-            ask = Arc::new(NetworkAsk::new(true, started + LOOKUPS_WITHIN));
+            ask = Arc::new(NetworkAsk::new(true, opens, started + LOOKUPS_WITHIN));
             result = NETWORK_ASK
                 .scope(ask.clone(), Box::pin(self.ask_once(cid, context.clone())))
                 .await;
@@ -962,7 +1832,430 @@ impl HttpRetriever {
             })
     }
 
+    /// One block that is not in the store. A site's block is asked first of the HTTP provider that
+    /// served the most of the site's earlier blocks (`SiteSessions`), and the provider lookup runs
+    /// only when that provider lacks the block, fails, or is late; a request with no session goes
+    /// straight to the lookup.
     async fn ask_network_for_block(
+        &self,
+        cid: &Cid,
+        context: Option<RetrievalRequestContext>,
+    ) -> Result<(Block, RetrievalSource)> {
+        let Some((key, base)) = self.site_session_provider_for_fetch(asks_resting(&context)) else {
+            return self.fetch_block_through_lookup(cid, context).boxed().await;
+        };
+        self.fetch_block_through_site_session(cid, context, key, base)
+            .await
+    }
+
+    /// How long a session request may go unanswered, however much it moves, before it may be
+    /// checked against the lookup.
+    fn site_session_slow_after(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(slow_after) = self.site_session_slow_after_override {
+            return slow_after;
+        }
+        SITE_SESSION_SLOW_AFTER
+    }
+
+    /// The gap after the first check that left a session provider as it was.
+    fn site_session_check_gap(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(gap) = self.site_session_check_gap_override {
+            return gap;
+        }
+        SITE_SESSION_CHECK_GAP
+    }
+
+    /// The turn to check the requests of the session provider `base`, if a request of this kind
+    /// still asks it: `None` when it has left the session of `key` or is skipped now.
+    fn site_session_check_turn_if_asked(
+        &self,
+        key: &Arc<str>,
+        base: &Url,
+        patient: bool,
+    ) -> Option<Arc<tokio::sync::Semaphore>> {
+        if self.passes_over(base.as_str(), patient) {
+            return None;
+        }
+        self.lock_site_sessions().check_turn(key, base)
+    }
+
+    /// Waits until a request that has been slow since `slow_at` may be checked: it is its turn
+    /// (one check at a time for a provider, first come first served) and the provider's gap since
+    /// its last unchanged check has passed. The turn is held by the permit this returns, until the
+    /// check ends. The request keeps running while it waits: whoever calls this races it.
+    async fn wait_for_site_session_check_turn(
+        &self,
+        key: &Arc<str>,
+        base: &Url,
+        patient: bool,
+        check_turn: Arc<tokio::sync::Semaphore>,
+        slow_at: TimerInstant,
+    ) -> SiteSessionCheckTurn {
+        tokio::time::sleep_until(slow_at).await;
+        let Ok(permit) = check_turn.acquire_owned().await else {
+            return SiteSessionCheckTurn::ProviderGone;
+        };
+        loop {
+            let next = self.lock_site_sessions().next_check_at(key, base);
+            match next {
+                None => return SiteSessionCheckTurn::ProviderGone,
+                Some(Some(at)) if at > TimerInstant::now() => tokio::time::sleep_until(at).await,
+                Some(_) => break,
+            }
+        }
+        // The provider may have left, or been marked, while this request waited for its turn.
+        if self.passes_over(base.as_str(), patient) {
+            return SiteSessionCheckTurn::ProviderGone;
+        }
+        SiteSessionCheckTurn::Granted(permit)
+    }
+
+    /// Records how a check ended in the provider's session entry, and ends the provider's turn.
+    /// Nothing for a request that was only late: it has no turn.
+    fn end_site_session_check(
+        &self,
+        cid: &Cid,
+        key: &Arc<str>,
+        base: &Url,
+        check: Option<tokio::sync::OwnedSemaphorePermit>,
+        end: SlowCheckEnd,
+    ) {
+        let Some(check) = check else {
+            return;
+        };
+        let outcome = end.outcome();
+        self.lock_site_sessions().record_check(
+            key,
+            base,
+            outcome,
+            TimerInstant::now(),
+            self.site_session_check_gap(),
+        );
+        tracing::info!(
+            phase = "site_session_check",
+            cid = %cid,
+            provider = %base,
+            outcome = match outcome {
+                SlowCheckOutcome::Lost => "lost",
+                SlowCheckOutcome::Kept => "kept",
+            },
+            reason = end.reason()
+        );
+        drop(check);
+    }
+
+    /// Asks the session provider `base` for the block, alone, under the limiter every HTTP provider
+    /// fetch shares. The lookup starts beside the request in two cases:
+    ///
+    /// - The request is late (`late`): no answer for its late time, counted from the moment it goes
+    ///   out, or no more of it for `HTTP_PROVIDER_STALLED_AFTER`. A block that takes longer than that to
+    ///   arrive, in pieces, is not late: on a slow line every large block is slow in total, and a
+    ///   duplicate for each would halve the person's speed. For the same reason the two do not both
+    ///   bring the block: whichever is sent its headers first goes on alone, as when two servers of
+    ///   a lookup race. Should that be the provider again, it is watched as before; should it be the
+    ///   lookup, the provider is asked once more only if the lookup brings nothing. A lookup that
+    ///   brings the block from another source counts as a miss for the provider.
+    /// - The request is slow in total, unanswered `SITE_SESSION_SLOW_AFTER` after it went out, and
+    ///   it is its turn: a provider has one check at a time, and after a check that left it as it
+    ///   was the next waits for a gap that doubles (`SiteSessions`). Here both run to the end, since
+    ///   the check is of which is quicker, and the first verified block wins. A lookup that brings
+    ///   the block from another source loses the check for the provider and the third lost check in
+    ///   a row takes it out of the session, the blocks it served unchecked in between not ending the
+    ///   run; its requests still waiting for their turn then go through the lookup alone, and record
+    ///   nothing. The session request answering first, the lookup bringing the block from the
+    ///   session provider itself, the lookup finding the block already in the store (the session
+    ///   request stores a block before it returns it), or the lookup finding nothing, leaves the
+    ///   provider as it was.
+    ///
+    /// A lookup that lists the provider sends its request there as the duplicate, on a connection
+    /// of its own, and when that duplicate serves the block it is no miss and no lost check. The
+    /// lookup is boxed, as the file's other races box it: it is a very large future, and a race
+    /// would hold it in its own.
+    ///
+    /// The request keeps its place in the limiter only until it answers, is late, or is checked. A
+    /// provider that never answers, or sends a block in dribbles, would otherwise hold the places
+    /// of every block of the site that asked it, and the lookups started beside them could not
+    /// fetch from any HTTP provider until those requests gave up. The place is looked at again
+    /// once it is held: the wait for it can be long, and a provider that left the session or was
+    /// set aside meanwhile is not asked. Nor is one that another request is asking for this block:
+    /// the lookup finds somebody else, or waits for that answer.
+    async fn fetch_block_through_site_session(
+        &self,
+        cid: &Cid,
+        context: Option<RetrievalRequestContext>,
+        key: Arc<str>,
+        base: Url,
+    ) -> Result<(Block, RetrievalSource)> {
+        let started = Instant::now();
+        let patient = asks_resting(&context);
+        let asking = self
+            .asking
+            .turn(self.store.partition(), *cid, &base, false)
+            .try_lock_owned();
+        let Ok(asking) = asking else {
+            return self.fetch_block_through_lookup(cid, context).boxed().await;
+        };
+        let permit = match self
+            .http_provider_fetch_limiter
+            .clone()
+            .acquire_owned()
+            .await
+        {
+            Ok(permit) => permit,
+            Err(err) => return Err(RetrievalError::LimiterClosed(err.to_string())),
+        };
+        let mut permit = Some(permit);
+        let late_after = self.http_provider_late_after(&base).await;
+        let stalled_after = self.http_provider_stalled_after();
+        let progress = ProgressMark::new();
+        let asked_at = Instant::now();
+        let slow_at = TimerInstant::now() + self.site_session_slow_after();
+        let first_headers: FirstHeaders = Arc::new(tokio::sync::watch::Sender::new(None));
+        let mut session_fetch = SITE_RACE
+            .scope(
+                (first_headers.clone(), TO_SITE_PROVIDER),
+                self.fetch_from_site_session_provider(cid, &base, &progress, false),
+            )
+            .boxed();
+        loop {
+            let Some(check_turn) = self.site_session_check_turn_if_asked(&key, &base, patient) else {
+                drop(permit);
+                drop(session_fetch);
+                drop(asking);
+                return self.fetch_block_through_lookup(cid, context).boxed().await;
+            };
+            let mut turn = self
+                .wait_for_site_session_check_turn(&key, &base, patient, check_turn, slow_at)
+                .boxed();
+            let early = tokio::select! {
+                biased;
+                result = &mut session_fetch => SessionRequestEarly::Answered(result),
+                _ = late(&progress, &first_headers, late_after, stalled_after) => {
+                    SessionRequestEarly::Late
+                }
+                turn = &mut turn => SessionRequestEarly::Turn(turn),
+            };
+            permit = None;
+            drop(turn);
+            let check = match early {
+                SessionRequestEarly::Answered(result) => {
+                    let settled =
+                        self.settle_site_session_fetch(cid, &key, &base, started, asked_at, result);
+                    // The lookup may ask this provider, and must not wait for this request's turn.
+                    drop(session_fetch);
+                    drop(asking);
+                    return match settled {
+                        SiteSessionSettled::Block(block) => {
+                            Ok((block, RetrievalSource::HttpProvider))
+                        }
+                        SiteSessionSettled::Failed(err) => Err(err),
+                        SiteSessionSettled::Lookup => {
+                            self.fetch_block_through_lookup(cid, context).boxed().await
+                        }
+                    };
+                }
+                SessionRequestEarly::Turn(SiteSessionCheckTurn::ProviderGone) => {
+                    drop(session_fetch);
+                    drop(asking);
+                    return self.fetch_block_through_lookup(cid, context).boxed().await;
+                }
+                SessionRequestEarly::Turn(SiteSessionCheckTurn::Granted(check)) => Some(check),
+                SessionRequestEarly::Late => None,
+            };
+            let races = check.is_none();
+            // The request may have been sent its headers before it fell silent.
+            first_headers.send_replace(None);
+            // The lookup usually lists the provider too: its request there is the duplicate, and goes
+            // on a connection of its own.
+            let served_by = Arc::new(std::sync::Mutex::new(None::<Url>));
+            let mut lookup = LATE_HTTP_PROVIDER
+                .scope(
+                    base.clone(),
+                    LOOKUP_HTTP_SERVER.scope(
+                        served_by.clone(),
+                        SITE_RACE.scope(
+                            (first_headers.clone(), THROUGH_LOOKUP),
+                            self.fetch_block_through_lookup(cid, context.clone())
+                                .boxed(),
+                        ),
+                    ),
+                )
+                .boxed();
+            let found = tokio::select! {
+                result = &mut session_fetch => {
+                    let settled =
+                        self.settle_site_session_fetch(cid, &key, &base, started, asked_at, result);
+                    self.end_site_session_check(
+                        cid,
+                        &key,
+                        &base,
+                        check,
+                        SlowCheckEnd::SessionRequestAnswered,
+                    );
+                    return match settled {
+                        SiteSessionSettled::Block(block) => {
+                            Ok((block, RetrievalSource::HttpProvider))
+                        }
+                        SiteSessionSettled::Failed(err) => Err(err),
+                        SiteSessionSettled::Lookup => lookup.await,
+                    };
+                }
+                found = &mut lookup => found,
+                _ = first_was(&first_headers, THROUGH_LOOKUP), if races => {
+                    // One body at a time crosses the line, and the silent request has none to give.
+                    session_fetch = self
+                        .fetch_from_site_session_provider(cid, &base, &progress, true)
+                        .boxed();
+                    lookup.await
+                }
+                _ = first_was(&first_headers, TO_SITE_PROVIDER), if races => continue,
+            };
+            return match found {
+                Ok(found) => {
+                    let served_by_provider = lookup_block_came_from(found.1, &served_by, &base);
+                    if check.is_some() {
+                        let end = slow_check_end_for_lookup_block(found.1, served_by_provider);
+                        self.end_site_session_check(cid, &key, &base, check, end);
+                    } else if served_by_provider {
+                        tracing::info!(
+                            phase = "site_session_fetch",
+                            cid = %cid,
+                            provider = %base,
+                            outcome = "late_served_by_duplicate",
+                            elapsed_ms = started.elapsed().as_millis()
+                        );
+                    } else {
+                        self.note_site_session_provider_late(cid, &key, &base, started);
+                    }
+                    Ok(found)
+                }
+                Err(lookup_err) => {
+                    self.end_site_session_check(cid, &key, &base, check, SlowCheckEnd::LookupFailed);
+                    let result = session_fetch.await;
+                    match self.settle_site_session_fetch(cid, &key, &base, started, asked_at, result)
+                    {
+                        SiteSessionSettled::Block(block) => {
+                            Ok((block, RetrievalSource::HttpProvider))
+                        }
+                        SiteSessionSettled::Failed(err) => Err(err),
+                        SiteSessionSettled::Lookup => Err(lookup_err),
+                    }
+                }
+            };
+        }
+    }
+
+    /// One request for a block to a session provider. `fetch_from_http_provider` verifies and stores
+    /// the block; the provider's score takes the time. Nothing is marked here: what an answer means
+    /// for the provider is settled by the caller (`settle_site_session_fetch`).
+    async fn fetch_from_site_session_provider(
+        &self,
+        cid: &Cid,
+        base: &Url,
+        progress: &ProgressMark,
+        on_new_connection: bool,
+    ) -> Result<Block> {
+        let mut cancel_trace = HttpProviderCandidateCancelTrace::new(
+            *cid,
+            base.clone(),
+            HttpProviderCandidateTrace {
+                provider_index: 0,
+                attempt_index: 0,
+                original_provider_index: 0,
+                score_elapsed: None,
+            },
+        );
+        let fetched = self
+            .fetch_from_http_provider(cid, base, &mut cancel_trace, on_new_connection, progress)
+            .await;
+        cancel_trace.complete();
+        let (block, stats) = fetched?;
+        self.set_aside.succeeded(base.as_str());
+        self.record_http_provider_success(base, stats.body_elapsed)
+            .await;
+        Ok(block)
+    }
+
+    /// What the session provider's answer means. A block counts for the provider. What says nothing
+    /// against it (404, 410, 451, a block too large for the line) is a miss, and the third miss in a
+    /// row takes it out of the session. Any other failure sets it aside for as long as that failure
+    /// warrants, as for every HTTP provider fetch (`record_http_provider_failure`), and takes it out
+    /// of the session, which the next block it serves puts it back in. This node's own failure ends
+    /// the fetch.
+    fn settle_site_session_fetch(
+        &self,
+        cid: &Cid,
+        key: &Arc<str>,
+        base: &Url,
+        started: Instant,
+        asked_at: Instant,
+        result: Result<Block>,
+    ) -> SiteSessionSettled {
+        let err = match result {
+            Ok(block) => {
+                self.lock_site_sessions()
+                    .record_served(key, base, Instant::now());
+                tracing::info!(
+                    phase = "site_session_fetch",
+                    cid = %cid,
+                    provider = %base,
+                    outcome = "hit",
+                    elapsed_ms = started.elapsed().as_millis()
+                );
+                return SiteSessionSettled::Block(block);
+            }
+            Err(err) => err,
+        };
+        let outcome = if err.kind() == FetchFailureKind::Final {
+            "error"
+        } else if HttpProviderFailure::of(&err) == HttpProviderFailure::NotTheServers {
+            self.lock_site_sessions().record_miss(key, base);
+            "miss"
+        } else {
+            self.record_http_provider_failure(base, asked_at, &err);
+            self.lock_site_sessions().remove_provider(key, base);
+            "error"
+        };
+        tracing::info!(
+            phase = "site_session_fetch",
+            cid = %cid,
+            provider = %base,
+            outcome,
+            error = %err,
+            elapsed_ms = started.elapsed().as_millis()
+        );
+        if err.kind() == FetchFailureKind::Final {
+            SiteSessionSettled::Failed(err)
+        } else {
+            SiteSessionSettled::Lookup
+        }
+    }
+
+    /// The lookup found the block, from another source, while the session provider was still
+    /// silent after its late time: that counts as a miss for the provider, so one that never answers
+    /// leaves the session rather than delaying every block of the site.
+    fn note_site_session_provider_late(
+        &self,
+        cid: &Cid,
+        key: &Arc<str>,
+        base: &Url,
+        started: Instant,
+    ) {
+        self.lock_site_sessions().record_miss(key, base);
+        tracing::info!(
+            phase = "site_session_fetch",
+            cid = %cid,
+            provider = %base,
+            outcome = "late",
+            elapsed_ms = started.elapsed().as_millis()
+        );
+    }
+
+    /// The provider lookup, then the providers it lists, the cached ones, the peers that served the
+    /// rest of the DAG, and Bitswap: the path every block takes that no session provider serves.
+    async fn fetch_block_through_lookup(
         &self,
         cid: &Cid,
         context: Option<RetrievalRequestContext>,
@@ -970,7 +2263,15 @@ impl HttpRetriever {
         let mut context = context;
         let mut zero_http_post_lookup_shortcut_timeout = false;
         let provider_cache_started = Instant::now();
-        let providers = match self.cached_providers(cid)? {
+        // An empty list is what a lookup found a moment ago, kept for a short while so that a page
+        // does not repeat the walk. A patient request does not take it at its word: it asks the peers
+        // that served the other blocks of its DAG, then looks the block up again, as for a block it
+        // never asked about, because the holder it waits for may have announced itself since.
+        let cached = match self.cached_providers(cid)? {
+            Some(providers) if providers.is_empty() && current_request_is_patient() => None,
+            cached => cached,
+        };
+        let providers = match cached {
             Some(providers) => {
                 tracing::info!(
                     phase = "provider_cache",
@@ -1041,6 +2342,7 @@ impl HttpRetriever {
                                     timeout_ms = BITSWAP_SESSION_LATE_PEER_WAIT.as_millis(),
                                     elapsed_ms = late_peer_elapsed_ms
                                 );
+                                let asked = late_recent_peers.iter().map(|peer| peer.id).collect::<Vec<_>>();
                                 let shortcut = self.fetch_from_recent_bitswap_peers(cid, late_recent_peers);
                                 tokio::pin!(shortcut);
                                 tokio::select! {
@@ -1106,21 +2408,19 @@ impl HttpRetriever {
                                                     }
                                                     if post_lookup_race_allowed
                                                     {
-                                                        if let Some((block, source)) = self
+                                                        return self
                                                             .fetch_after_session_shortcut_provider_lookup(
                                                                 cid,
                                                                 &providers,
-                                                                context.clone(),
+                                                                context,
                                                                 shortcut.as_mut(),
                                                             )
-                                                            .await?
-                                                        {
-                                                            return Ok((block, source));
-                                                        }
+                                                            .await;
                                                     } else {
                                                         match self
                                                             .fetch_after_zero_http_post_lookup_dns_prefetch(
                                                                 cid,
+                                                                &asked,
                                                                 &providers,
                                                                 context.clone(),
                                                                 shortcut.as_mut(),
@@ -1144,6 +2444,7 @@ impl HttpRetriever {
                                                                 match self
                                                                     .wait_for_session_shortcut_post_lookup(
                                                                         cid,
+                                                                        &asked,
                                                                         &providers,
                                                                         http_provider_count,
                                                                         context.as_ref(),
@@ -1190,6 +2491,7 @@ impl HttpRetriever {
                     };
                     (providers, routing_started.elapsed().as_millis())
                 } else {
+                    let asked = recent_peers.iter().map(|peer| peer.id).collect::<Vec<_>>();
                     let shortcut = async {
                         tokio::time::sleep(bitswap_session_shortcut_grace()).await;
                         self.fetch_from_recent_bitswap_peers(cid, recent_peers)
@@ -1305,21 +2607,19 @@ impl HttpRetriever {
                                                 }
                                                 if post_lookup_race_allowed
                                                 {
-                                                    if let Some((block, source)) = self
+                                                    return self
                                                         .fetch_after_session_shortcut_provider_lookup(
                                                             cid,
                                                             &providers,
-                                                            context.clone(),
+                                                            context,
                                                             shortcut.as_mut(),
                                                         )
-                                                        .await?
-                                                    {
-                                                        return Ok((block, source));
-                                                    }
+                                                        .await;
                                                 } else {
                                                     match self
                                                         .fetch_after_zero_http_post_lookup_dns_prefetch(
                                                             cid,
+                                                            &asked,
                                                             &providers,
                                                             context.clone(),
                                                             shortcut.as_mut(),
@@ -1343,6 +2643,7 @@ impl HttpRetriever {
                                                             match self
                                                                 .wait_for_session_shortcut_post_lookup(
                                                                     cid,
+                                                                    &asked,
                                                                     &providers,
                                                                     http_provider_count,
                                                                     context.as_ref(),
@@ -1406,35 +2707,38 @@ impl HttpRetriever {
         if let Some(block) = self.recheck_block_store(cid)? {
             return Ok((block, RetrievalSource::Cache));
         }
-        match self
-            .fetch_from_known_providers(cid, &providers, context.clone())
+        self.fetch_from_known_providers(cid, &providers, context)
             .await
-        {
-            Ok((block, source)) => Ok((block, source)),
-            Err(err) if providers.is_empty() && is_no_provider_error(&err) => {
-                tracing::info!(
-                    phase = "provider_refresh_skipped_empty_provider_set",
-                    cid = %cid,
-                    error = %err,
-                    initial_error = %err
-                );
-                Err(err)
-            }
-            // An ask made again after an outage pause does not repeat the lookup.
-            Err(err)
-                if !asking_resting_servers() && should_refresh_providers_after_failure(&err) =>
-            {
-                self.fetch_after_every_provider_failed(cid, providers, context, err)
-                    .await
-            }
-            Err(err) => Err(err),
+    }
+
+    /// Whether a request leaves this server or peer out while there is another to ask. A request that
+    /// cannot wait leaves out one that is resting for any reason. A patient request (a pin, which asks
+    /// again) leaves out only one that named a time to come back at, and that time has not come: a slow
+    /// answer is no reason not to ask again, and the peers that served the rest of the same DAG are often
+    /// the only holders. One that sent wrong bytes is left out by every request.
+    fn passes_over(&self, key: &str, patient: bool) -> bool {
+        match self.set_aside.standing(key) {
+            Standing::Open => false,
+            Standing::Resting { not_before, .. } => !patient || Instant::now() < not_before,
+            Standing::Refused => true,
         }
+    }
+
+    /// Passes over a peer that said nothing, and returns for how long. A patient request leaves no such
+    /// mark: it would make every page read of the same site skip the peers a pin is still waiting on.
+    fn set_aside_silent_peer(&self, peer: &str, asked_at: Instant) -> Duration {
+        if current_request_is_patient() {
+            return Duration::ZERO;
+        }
+        self.set_aside
+            .silent(peer, asked_at, BAD_BITSWAP_PROVIDER_TTL)
     }
 
     fn recheck_block_store(&self, cid: &Cid) -> Result<Option<Block>> {
         let cache_started = Instant::now();
         match self.store.get(cid)? {
             Some(block) => {
+                self.openings.block_came(self.store.partition());
                 tracing::info!(
                     phase = "block_store_get",
                     cid = %cid,
@@ -1485,12 +2789,16 @@ impl HttpRetriever {
         context: Option<RetrievalRequestContext>,
         options: ProviderFetchOptions,
     ) -> Result<(Block, RetrievalSource)> {
+        refuse_unverifiable_hash(cid)?;
         tracing::info!(
             phase = "provider_fetch_start",
             cid = %cid,
             provider_count = providers.len()
         );
-        let http_provider_bases = self.http_provider_bases_to_ask(providers);
+        let patient = context
+            .as_ref()
+            .is_some_and(RetrievalRequestContext::is_patient);
+        let http_provider_bases = self.http_provider_bases_to_ask(providers, patient);
         let bitswap_provider_candidate_available = has_bitswap_provider_candidate(providers);
         let http_provider_count = http_provider_bases.len();
         self.maybe_spawn_top_level_bitswap_provider_preconnect(
@@ -1614,7 +2922,7 @@ impl HttpRetriever {
 
     /// The HTTP servers to ask now. Resting ones are left out while somebody
     /// else can be asked, so that a set-aside never leaves nobody.
-    fn http_provider_bases_to_ask(&self, providers: &[Provider]) -> Vec<Url> {
+    fn http_provider_bases_to_ask(&self, providers: &[Provider], patient: bool) -> Vec<Url> {
         let mut open = Vec::new();
         let mut resting = Vec::new();
         let mut hosts = std::collections::HashSet::new();
@@ -1622,6 +2930,9 @@ impl HttpRetriever {
         for base in bases.filter(|base| hosts.insert((base.host_str(), base.port()))) {
             match self.set_aside.standing(base.as_str()) {
                 Standing::Open => open.push(base.clone()),
+                Standing::Resting { .. } if !self.passes_over(base.as_str(), patient) => {
+                    open.push(base.clone())
+                }
                 Standing::Resting { until, not_before } => {
                     resting.push((until, not_before, base.clone()))
                 }
@@ -1635,7 +2946,7 @@ impl HttpRetriever {
                 && provider
                     .id
                     .as_deref()
-                    .is_some_and(|id| self.set_aside.standing(id) == Standing::Open)
+                    .is_some_and(|id| !self.passes_over(id, patient))
         });
         if asking_resting_servers() || (open.is_empty() && !open_peer) {
             resting.sort_by_key(|(until, _, _)| *until);
@@ -1888,7 +3199,10 @@ impl HttpRetriever {
                                     );
                                     return Ok(Some((block, RetrievalSource::HttpProvider)));
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    if err.kind() == FetchFailureKind::Final {
+                                        return Err(err);
+                                    }
                                     failed_provider_count += 1;
                                     if !direct_ip_bitswap_started {
                                         direct_ip_bitswap_started = true;
@@ -2246,13 +3560,13 @@ impl HttpRetriever {
         providers: &[Provider],
         context: Option<RetrievalRequestContext>,
         mut shortcut: Pin<&mut F>,
-    ) -> Result<Option<(Block, RetrievalSource)>>
+    ) -> Result<(Block, RetrievalSource)>
     where
         F: Future<Output = Result<Option<Block>>>,
     {
         let post_lookup_grace = bitswap_session_post_lookup_grace(providers, context.as_ref());
         let http_provider_count = provider_http_url_count(providers);
-        let provider_fetch = self.fetch_from_providers_with_source(cid, providers, context.clone());
+        let provider_fetch = self.fetch_from_known_providers(cid, providers, context.clone());
         tokio::pin!(provider_fetch);
         let race_started = Instant::now();
         let provider_count = providers.len();
@@ -2271,7 +3585,7 @@ impl HttpRetriever {
                         provider_count,
                         http_provider_count
                     );
-                    Ok(Some((block, RetrievalSource::Bitswap)))
+                    Ok((block, RetrievalSource::Bitswap))
                 }
                 Ok(None) => {
                     tracing::info!(
@@ -2295,7 +3609,7 @@ impl HttpRetriever {
                                 provider_count,
                                 http_provider_count
                             );
-                            Ok(Some((block, source)))
+                            Ok((block, source))
                         }
                         Err(err) => {
                             tracing::info!(
@@ -2308,7 +3622,8 @@ impl HttpRetriever {
                                 http_provider_count,
                                 error = %err
                             );
-                            Ok(None)
+                            self.cache_providers(cid, &with_later_providers(providers))?;
+                            Err(err)
                         }
                     }
                 }
@@ -2363,7 +3678,7 @@ impl HttpRetriever {
                                             provider_count,
                                             http_provider_count
                                         );
-                                        return Ok(Some((bitswap_block, RetrievalSource::Bitswap)));
+                                        return Ok((bitswap_block, RetrievalSource::Bitswap));
                                     }
                                     Ok(Ok(None)) => {
                                         provider_win_grace_outcome = "bitswap_miss";
@@ -2420,7 +3735,7 @@ impl HttpRetriever {
                             provider_count,
                             http_provider_count
                         );
-                        Ok(Some((block, source)))
+                        Ok((block, source))
                     }
                     Err(err) => {
                         tracing::info!(
@@ -2433,16 +3748,35 @@ impl HttpRetriever {
                             http_provider_count,
                             error = %err
                         );
-                        Ok(None)
+                        self.cache_providers(cid, &with_later_providers(providers))?;
+                        match shortcut.await {
+                            Ok(Some(block)) => Ok((block, RetrievalSource::Bitswap)),
+                            _ => Err(err),
+                        }
                     }
                 }
             }
         }
     }
 
+    /// Resolves when a block asked of the peers `asked` is to be asked of the `providers` its lookup named.
+    /// That is never when they are nobody new: the want that is out would be thrown away, to be sent to
+    /// the same peers again, behind all they were asked for since. Otherwise it is once the asked
+    /// send nothing for `grace`: while they send, their answer is on its way, and the others would only
+    /// send it a second time.
+    async fn ask_the_named_too(&self, asked: &[PeerId], providers: &[Provider], grace: Duration) {
+        if names_nobody_new(providers, asked) {
+            return std::future::pending().await;
+        }
+        self.messages
+            .quiet(asked, grace, BITSWAP_SESSION_SHORTCUT_TIMEOUT)
+            .await;
+    }
+
     async fn wait_for_session_shortcut_post_lookup<F>(
         &self,
         cid: &Cid,
+        asked: &[PeerId],
         providers: &[Provider],
         http_provider_count: usize,
         context: Option<&RetrievalRequestContext>,
@@ -2453,8 +3787,13 @@ impl HttpRetriever {
     {
         let post_lookup_grace = bitswap_session_post_lookup_grace(providers, context);
         let post_lookup_started = Instant::now();
-        match timeout(post_lookup_grace, &mut shortcut).await {
-            Ok(shortcut_result) => match shortcut_result {
+        let waited = tokio::select! {
+            biased;
+            shortcut_result = shortcut.as_mut() => Some(shortcut_result),
+            _ = self.ask_the_named_too(asked, providers, post_lookup_grace) => None,
+        };
+        match waited {
+            Some(shortcut_result) => match shortcut_result {
                 Ok(Some(block)) => {
                     tracing::info!(
                         phase = "bitswap_session_shortcut_post_lookup_wait",
@@ -2493,7 +3832,7 @@ impl HttpRetriever {
                     Err(err)
                 }
             },
-            Err(_) => {
+            None => {
                 tracing::info!(
                     phase = "bitswap_session_shortcut_post_lookup_wait",
                     cid = %cid,
@@ -2511,6 +3850,7 @@ impl HttpRetriever {
     async fn fetch_after_zero_http_post_lookup_dns_prefetch<F>(
         &self,
         cid: &Cid,
+        asked: &[PeerId],
         providers: &[Provider],
         context: Option<RetrievalRequestContext>,
         mut shortcut: Pin<&mut F>,
@@ -2547,7 +3887,7 @@ impl HttpRetriever {
 
         let dns_prefetch = self.prefetch_bitswap_dns_expansion_caches(providers);
         tokio::pin!(dns_prefetch);
-        let post_lookup_wait = tokio::time::sleep(post_lookup_grace);
+        let post_lookup_wait = self.ask_the_named_too(asked, providers, post_lookup_grace);
         tokio::pin!(post_lookup_wait);
         let mut dns_caches = None;
         let mut wait_timed_out = false;
@@ -2961,8 +4301,8 @@ impl HttpRetriever {
             attempted_provider_count += 1;
             pending.push(self.race_http_provider_candidate(
                 *cid,
-                scheduled_index,
                 candidate,
+                Racer::new((scheduled_index, 0)),
                 first_headers.clone(),
             ));
         }
@@ -3016,10 +4356,14 @@ impl HttpRetriever {
                             );
                             return Ok(Some(block));
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            // This node's own failure (its store) is the same for every provider.
+                            if err.kind() == FetchFailureKind::Final {
+                                return Err(err);
+                            }
                             failed_provider_count += 1;
                             first_headers.send_if_modified(|winner| {
-                                let held = *winner == Some(result.provider_index);
+                                let held = *winner == Some((result.provider_index, 0));
                                 if held {
                                     *winner = None;
                                 }
@@ -3028,11 +4372,11 @@ impl HttpRetriever {
                             if let Some((scheduled_index, candidate)) = next_bases.pop_front() {
                                 attempted_provider_count += 1;
                                 pending.push(self.race_http_provider_candidate(
-                *cid,
-                scheduled_index,
-                candidate,
-                first_headers.clone(),
-            ));
+                                    *cid,
+                                    candidate,
+                                    Racer::new((scheduled_index, 0)),
+                                    first_headers.clone(),
+                                ));
                             }
                         }
                     }
@@ -3040,13 +4384,15 @@ impl HttpRetriever {
                 _ = &mut hedge, if !hedge_fired
                     && !completion_seen_before_hedge
                     && next_bases.len() > 0 => {
-                    if self.receiving.contains(cid) {
+                    if self.receiving.is_moving(cid) {
                         hedge
                             .as_mut()
                             .reset(tokio::time::Instant::now() + HTTP_PROVIDER_HEDGE_AFTER);
                         continue;
                     }
                     hedge_fired = true;
+                    // Whoever sent its headers has stood still since: the race is open again.
+                    first_headers.send_replace(None);
                     if let Some((scheduled_index, candidate)) = next_bases.pop_front() {
                         tracing::info!(
                             phase = "http_provider_hedge",
@@ -3065,11 +4411,11 @@ impl HttpRetriever {
                         );
                         attempted_provider_count += 1;
                         pending.push(self.race_http_provider_candidate(
-                *cid,
-                scheduled_index,
-                candidate,
-                first_headers.clone(),
-            ));
+                            *cid,
+                            candidate,
+                            Racer::new((scheduled_index, 0)),
+                            first_headers.clone(),
+                        ));
                     }
                 }
             }
@@ -3187,7 +4533,10 @@ impl HttpRetriever {
                                     );
                                     return Ok((block, RetrievalSource::HttpProvider));
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    if err.kind() == FetchFailureKind::Final {
+                                        return Err(err);
+                                    }
                                     if !bitswap_started {
                                         bitswap_started = true;
                                         push_single_http_bitswap_hedge(
@@ -3355,7 +4704,10 @@ impl HttpRetriever {
                                     );
                                     return Ok((block, RetrievalSource::HttpProvider));
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    if err.kind() == FetchFailureKind::Final {
+                                        return Err(err);
+                                    }
                                     if !bitswap_started {
                                         bitswap_started = true;
                                         push_single_http_session_bitswap_hedge(
@@ -3422,23 +4774,56 @@ impl HttpRetriever {
         single_http_5xx_fast_bitswap_fallback: bool,
     ) -> Result<Option<Block>> {
         let mut pending = FuturesUnordered::new();
-        pending.push(self.fetch_from_http_provider_candidate_with_index(
+        let first_headers: FirstHeaders = Arc::new(tokio::sync::watch::Sender::new(None));
+        // The duplicate goes out when the first request is late (`late`), not when the delay has
+        // passed since it went out: a block that is arriving is not late. The silence counts from the moment the request goes out, which is when it holds a place of the
+        // limiter: the wait for one is not the provider's silence, and under load it can be longer
+        // than the delay. The two then race as two servers do: the one whose headers come first
+        // goes on alone, and the other is asked again only if that one fails.
+        let first_progress = ProgressMark::new();
+        let (first_went_out, first_has_gone_out) = oneshot::channel();
+        pending.push(self.race_http_provider_candidate(
             *cid,
-            0,
             candidate.clone(),
-            0,
+            Racer {
+                attempt: (0, 0),
+                progress: first_progress.clone(),
+                went_out: Some(first_went_out),
+            },
+            first_headers.clone(),
         ));
+        let self_hedge_after = self
+            .single_http_provider_self_hedge_after(&candidate.base)
+            .await;
+        let stalled_after = self.http_provider_stalled_after();
+        let hedge = async {
+            if first_has_gone_out.await.is_ok() {
+                late(&first_progress, &first_headers, self_hedge_after, stalled_after).await;
+            } else {
+                // The request ended without going out: its result is the loop's to handle.
+                std::future::pending::<()>().await;
+            }
+        };
+        tokio::pin!(hedge);
         let mut attempted_provider_count = 1usize;
         let mut failed_provider_count = 0usize;
         let mut hedge_fired = false;
+        let mut one_gave_way = false;
 
         while !pending.is_empty() {
             tokio::select! {
                 biased;
 
                 result = pending.next() => {
-                    let Some(result) = result else {
+                    let Some(raced) = result else {
                         break;
+                    };
+                    let result = match raced {
+                        Raced::Answered(result) => result,
+                        Raced::Dropped(..) => {
+                            one_gave_way = true;
+                            continue;
+                        }
                     };
                     match result.result {
                         Ok(block) => {
@@ -3470,7 +4855,13 @@ impl HttpRetriever {
                             return Ok(Some(block));
                         }
                         Err(err) => {
+                            if err.kind() == FetchFailureKind::Final {
+                                return Err(err);
+                            }
                             failed_provider_count += 1;
+                            if says_block_is_missing(&err) {
+                                break;
+                            }
                             let server_error_status = http_provider_server_error_status(&err);
                             if pending.is_empty()
                                 && !hedge_fired
@@ -3503,13 +4894,20 @@ impl HttpRetriever {
                                 err,
                                 RetrievalError::HttpRetryLater { .. }
                                     | RetrievalError::HttpClient(
-                                        orivon_ipfs_namesys::wasi_http::WasiHttpError::TooSlow
-                                            | orivon_ipfs_namesys::wasi_http::WasiHttpError::Certificate(_)
+                                        WasiHttpError::TooSlow | WasiHttpError::Certificate(_)
                                     )
                             );
-                            if pending.is_empty() && !hedge_fired && at_once {
+                            // The duplicate that is still waiting shares the server's silence: it
+                            // adds nothing to the time a silent server is given.
+                            let silent = matches!(err, RetrievalError::HttpClient(WasiHttpError::Timeout));
+                            if silent && !pending.is_empty() && first_headers.borrow().is_none() {
+                                break;
+                            }
+                            let another = !hedge_fired || std::mem::take(&mut one_gave_way);
+                            if pending.is_empty() && another && at_once {
                                 attempted_provider_count += 1;
                                 hedge_fired = true;
+                                first_headers.send_replace(None);
                                 tracing::info!(
                                     phase = "http_provider_self_hedge",
                                     cid = %cid,
@@ -3524,15 +4922,42 @@ impl HttpRetriever {
                                         .unwrap_or_default(),
                                     reason = "initial_failure"
                                 );
-                                pending.push(self.fetch_from_http_provider_candidate_with_index(
+                                pending.push(self.race_http_provider_candidate(
                                     *cid,
-                                    0,
                                     candidate.clone(),
-                                    1,
+                                    Racer::new((0, 1)),
+                                    first_headers.clone(),
                                 ));
                             }
                         }
                     }
+                }
+                _ = &mut hedge, if !hedge_fired => {
+                    hedge_fired = true;
+                    attempted_provider_count += 1;
+                    tracing::info!(
+                        phase = "http_provider_self_hedge",
+                        cid = %cid,
+                        provider = %candidate.base,
+                        timeout_ms = self_hedge_after.as_millis(),
+                        provider_index = 0,
+                        attempt_index = 1usize,
+                        original_provider_rank = candidate.original_index + 1,
+                        provider_scored = candidate.score_elapsed.is_some(),
+                        provider_score_ms = candidate
+                            .score_elapsed
+                            .map(|elapsed| elapsed.as_millis())
+                            .unwrap_or_default(),
+                        reason = "slow_single_provider"
+                    );
+                    // It may have sent its headers before it fell silent.
+                    first_headers.send_replace(None);
+                    pending.push(self.race_http_provider_candidate(
+                        *cid,
+                        candidate.clone(),
+                        Racer::new((0, 1)),
+                        first_headers.clone(),
+                    ));
                 }
             }
         }
@@ -3556,26 +4981,33 @@ impl HttpRetriever {
     async fn race_http_provider_candidate(
         &self,
         cid: Cid,
-        provider_index: usize,
         candidate: ScoredHttpProviderBase,
+        racer: Racer,
         first: FirstHeaders,
     ) -> Raced {
+        let Racer {
+            attempt,
+            progress,
+            went_out,
+        } = racer;
         let mut first_headers = first.subscribe();
-        let attempt = RACE.scope(
-            (first, provider_index),
-            self.fetch_from_http_provider_candidate_with_index(
+        let fetch = RACE.scope(
+            (first, attempt),
+            self.fetch_from_http_provider_candidate_watched(
                 cid,
-                provider_index,
+                attempt.0,
                 candidate.clone(),
-                0,
+                attempt.1,
+                progress,
+                went_out,
             ),
         );
         tokio::select! {
             biased;
 
-            result = attempt => Raced::Answered(result),
-            _ = first_headers.wait_for(|winner| winner.is_some_and(|at| at != provider_index)) => {
-                Raced::Dropped(provider_index, candidate)
+            result = fetch => Raced::Answered(result),
+            _ = first_headers.wait_for(|winner| winner.is_some_and(|at| at != attempt)) => {
+                Raced::Dropped(attempt.0, candidate)
             }
         }
     }
@@ -3587,6 +5019,29 @@ impl HttpRetriever {
         candidate: ScoredHttpProviderBase,
         attempt_index: usize,
     ) -> HttpProviderCandidateResult {
+        self.fetch_from_http_provider_candidate_watched(
+            cid,
+            provider_index,
+            candidate,
+            attempt_index,
+            ProgressMark::new(),
+            None,
+        )
+        .await
+    }
+
+    /// `fetch_from_http_provider_candidate_with_index`, with the mark of the request in the
+    /// caller's hands, which watches it for silence, and `went_out`, which tells the caller the
+    /// request has gone out: the silence is counted from there, not from the wait for a place.
+    async fn fetch_from_http_provider_candidate_watched(
+        &self,
+        cid: Cid,
+        provider_index: usize,
+        candidate: ScoredHttpProviderBase,
+        attempt_index: usize,
+        progress: ProgressMark,
+        went_out: Option<oneshot::Sender<()>>,
+    ) -> HttpProviderCandidateResult {
         let base = candidate.base;
         let trace = HttpProviderCandidateTrace {
             provider_index,
@@ -3595,7 +5050,7 @@ impl HttpRetriever {
             score_elapsed: candidate.score_elapsed,
         };
         let result = self
-            .fetch_from_http_provider_candidate(cid, base.clone(), trace)
+            .fetch_from_http_provider_candidate(cid, base.clone(), trace, &progress, went_out)
             .await;
         HttpProviderCandidateResult {
             provider_index,
@@ -3612,9 +5067,14 @@ impl HttpRetriever {
         cid: Cid,
         base: Url,
         trace: HttpProviderCandidateTrace,
+        progress: &ProgressMark,
+        went_out: Option<oneshot::Sender<()>>,
     ) -> Result<Block> {
+        let on_new_connection = http_request_goes_on_new_connection(&base, trace.attempt_index);
         let mut cancel_trace = HttpProviderCandidateCancelTrace::new(cid, base.clone(), trace);
-        let turn = self.asking.turn(self.store.partition(), cid, &base);
+        let turn = self
+            .asking
+            .turn(self.store.partition(), cid, &base, on_new_connection);
         cancel_trace.set_stage("waiting_turn");
         let _turn = match turn.try_lock() {
             Ok(held) => held,
@@ -3657,9 +5117,7 @@ impl HttpRetriever {
                     error = %err,
                     elapsed_ms = limiter_started.elapsed().as_millis()
                 );
-                return Err(RetrievalError::Bitswap(format!(
-                    "HTTP provider limiter closed: {err}"
-                )));
+                return Err(RetrievalError::LimiterClosed(err.to_string()));
             }
         };
         let started = Instant::now();
@@ -3667,8 +5125,13 @@ impl HttpRetriever {
             cancel_trace.complete();
             return Err(RetrievalError::NoHttpProviders);
         }
+        // The request goes out now: its silence counts from here, not from the wait for a place.
+        progress.touch();
+        if let Some(went_out) = went_out {
+            let _ = went_out.send(());
+        }
         match self
-            .fetch_from_http_provider(&cid, &base, &mut cancel_trace)
+            .fetch_from_http_provider(&cid, &base, &mut cancel_trace, on_new_connection, progress)
             .await
         {
             Ok((block, stats)) => {
@@ -3676,6 +5139,8 @@ impl HttpRetriever {
                 self.set_aside.succeeded(base.as_str());
                 self.record_http_provider_success(&base, stats.body_elapsed)
                     .await;
+                self.record_site_session_hit(&base);
+                note_lookup_http_server(&base);
                 tracing::info!(
                     phase = "http_provider_fetch",
                     cid = %cid,
@@ -3717,7 +5182,13 @@ impl HttpRetriever {
                 self.set_aside.refuse(base.as_str());
             }
             HttpProviderFailure::MayPass { retry_after } => {
-                let ask_again_at = self.set_aside.failed(base.as_str(), asked_at, retry_after);
+                // A patient request marks nobody for failing (see `set_aside_silent_peer`), but a
+                // time the server itself named holds for everybody.
+                let ask_again_at = if retry_after.is_none() && current_request_is_patient() {
+                    Instant::now()
+                } else {
+                    self.set_aside.failed(base.as_str(), asked_at, retry_after)
+                };
                 tracing::info!(phase = "provider_set_aside", provider = %base, wrong_bytes = false);
                 note_passing_failure(ask_again_at);
             }
@@ -3725,7 +5196,9 @@ impl HttpRetriever {
             // alike, so this never grows into the set-aside of a server that is down.
             HttpProviderFailure::CertificateRefused => {
                 tracing::info!(phase = "provider_certificate_refused", provider = %base);
-                self.set_aside.rest(base.as_str(), CERTIFICATE_REST);
+                if !current_request_is_patient() {
+                    self.set_aside.rest(base.as_str(), CERTIFICATE_REST);
+                }
                 note_passing_failure(Instant::now() + CERTIFICATE_REST);
             }
             HttpProviderFailure::NotTheServers => {}
@@ -3946,49 +5419,64 @@ impl HttpRetriever {
         cid: &Cid,
         base: &Url,
         cancel_trace: &mut HttpProviderCandidateCancelTrace,
+        on_new_connection: bool,
+        progress: &ProgressMark,
     ) -> Result<(Block, HttpProviderResponseStats)> {
-        self.fetch_from_http_provider_with_wasi_client(cid, base, cancel_trace)
-            .await
+        self.fetch_from_http_provider_with_wasi_client(
+            cid,
+            base,
+            cancel_trace,
+            on_new_connection,
+            progress,
+        )
+        .await
     }
 
     /// The HTTP provider fetch for targets without reqwest: the same request,
-    /// the same rules (no redirects, a bounded body, a timeout, the bytes
-    /// checked against the CID before they are stored), over
-    /// `orivon_ipfs_namesys::wasi_http`. Built on every target so its tests
-    /// run natively; only WASI calls it outside tests.
+    /// the same rules (no redirects, a bounded body, the limits on silence and
+    /// on the whole request, the bytes checked against the CID before they are
+    /// stored), over `orivon_ipfs_namesys::wasi_http` and in pieces where a line cuts its
+    /// connections short, on a connection of its own when `on_new_connection` (a duplicate of a
+    /// late request). `progress` moves when the
+    /// response head arrives and with each piece of the body. Built on every
+    /// target so its tests run natively; only WASI calls it outside tests.
     #[cfg_attr(not(target_os = "wasi"), allow(dead_code))]
     async fn fetch_from_http_provider_with_wasi_client(
         &self,
         cid: &Cid,
         base: &Url,
         cancel_trace: &mut HttpProviderCandidateCancelTrace,
+        on_new_connection: bool,
+        progress: &ProgressMark,
     ) -> Result<(Block, HttpProviderResponseStats)> {
         let started = Instant::now();
         let url = base
             .join(&format!("/ipfs/{cid}?format=raw"))
             .map_err(RetrievalError::Url)?;
         cancel_trace.set_stage("waiting_headers");
-        let receiving = &self.receiving;
+        let mut headers_elapsed = None;
         let mut arriving = None;
-        let response = timeout(
-            HTTP_PROVIDER_HARD_LIMIT,
-            orivon_ipfs_namesys::pieces::get_past_cuts(
-                url.as_str(),
-                &[("accept", "application/vnd.ipld.raw")],
-                HTTP_PROVIDER_SILENCE,
-                DEFAULT_MAX_BLOCK_SIZE,
-                |status| {
-                    if (200..300).contains(&status) {
-                        headers_arrived();
-                        arriving = Some(receiving.start(*cid));
-                    }
-                },
-            ),
+        let response = pieces::get_past_cuts(
+            url.as_str(),
+            &[("accept", "application/vnd.ipld.raw")],
+            DEFAULT_MAX_BLOCK_SIZE,
+            GetOptions {
+                timeout: self.http_provider_request_ceiling(),
+                max_silence: Some(self.http_provider_max_silence()),
+                progress: Some(progress.clone()),
+                on_new_connection,
+            },
+            |status| {
+                headers_elapsed = Some(started.elapsed());
+                if (200..300).contains(&status) {
+                    headers_arrived();
+                    arriving = Some(self.receiving.start(*cid, progress));
+                }
+            },
         )
-        .await
-        .map_err(|_| too_slow())??;
+        .await?;
         drop(arriving);
-        let headers_elapsed = started.elapsed();
+        let headers_elapsed = headers_elapsed.unwrap_or_else(|| started.elapsed());
         if !(200..300).contains(&response.status) {
             return Err(
                 match retry_later(response.status, response.header_str("retry-after")) {
@@ -4017,54 +5505,76 @@ impl HttpRetriever {
         ))
     }
 
+    /// The reqwest client keeps its own connections and has none to choose: `on_new_connection`
+    /// changes nothing here. It touches `progress` when the response head arrives and with each
+    /// chunk of the body, and ends the request by the same two limits as the WASI client
+    /// (`within_silence_limits`).
     #[cfg(not(target_os = "wasi"))]
     async fn fetch_from_http_provider(
         &self,
         cid: &Cid,
         base: &Url,
         cancel_trace: &mut HttpProviderCandidateCancelTrace,
+        on_new_connection: bool,
+        progress: &ProgressMark,
     ) -> Result<(Block, HttpProviderResponseStats)> {
+        #[cfg(test)]
+        if self.http_provider_reads_with_wasi_client {
+            return self
+                .fetch_from_http_provider_with_wasi_client(
+                    cid,
+                    base,
+                    cancel_trace,
+                    on_new_connection,
+                    progress,
+                )
+                .await;
+        }
+        #[cfg(test)]
+        if on_new_connection {
+            self.new_connection_requests
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(base.clone());
+        }
+        #[cfg(not(test))]
+        let _ = on_new_connection;
         let started = Instant::now();
         let url = base
             .join(&format!("/ipfs/{cid}?format=raw"))
             .map_err(RetrievalError::Url)?;
         cancel_trace.set_stage("waiting_headers");
-        let request = self
-            .client
-            .get(url)
-            .header("accept", "application/vnd.ipld.raw")
-            .send();
-        let transfer = async {
-            let response = match timeout(HTTP_PROVIDER_SILENCE, request).await {
-                Ok(Ok(response)) => {
-                    let header = response.headers().get("retry-after");
-                    let header = header.and_then(|value| value.to_str().ok());
-                    if let Some(err) = retry_later(response.status().as_u16(), header) {
-                        return Err(err);
-                    }
-                    response.error_for_status()?
-                }
-                Ok(Err(err)) => return Err(err.into()),
-                Err(_) => return Err(silent()),
-            };
-            let headers_elapsed = started.elapsed();
-            cancel_trace.set_stage("reading_body");
-            headers_arrived();
-            let _arriving = self.receiving.start(*cid);
-            let body =
-                limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE, HTTP_PROVIDER_SILENCE)
+        let (headers_elapsed, body_stats, bytes) = within_silence_limits(
+            async {
+                let response = self
+                    .client
+                    .get(url)
+                    .header("accept", "application/vnd.ipld.raw")
+                    .send()
                     .await?;
-            Ok((headers_elapsed, body))
-        };
-        let (
-            headers_elapsed,
-            LimitedResponseBytes {
-                bytes,
-                stats: body_stats,
+                let header = response.headers().get("retry-after");
+                let header = header.and_then(|value| value.to_str().ok());
+                if let Some(err) = retry_later(response.status().as_u16(), header) {
+                    return Err(err);
+                }
+                let response = response.error_for_status()?;
+                progress.touch();
+                let headers_elapsed = started.elapsed();
+                cancel_trace.set_stage("reading_body");
+                headers_arrived();
+                let _arriving = self.receiving.start(*cid, progress);
+                let LimitedResponseBytes {
+                    bytes,
+                    stats: body_stats,
+                } = limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE, Some(progress))
+                    .await?;
+                Ok((headers_elapsed, body_stats, bytes))
             },
-        ) = timeout(HTTP_PROVIDER_HARD_LIMIT, transfer)
-            .await
-            .map_err(|_| too_slow())??;
+            progress,
+            self.http_provider_max_silence(),
+            self.http_provider_request_ceiling(),
+        )
+        .await?;
         let body_elapsed = started.elapsed();
         cancel_trace.set_stage("verifying_block");
         verify_block(cid, &bytes)?;
@@ -4472,11 +5982,15 @@ impl HttpRetriever {
             addr_with_certhash_count = quality.addr_with_certhash_count,
             elapsed_ms = peer_started.elapsed().as_millis()
         );
+        let patient = context
+            .as_ref()
+            .is_some_and(RetrievalRequestContext::is_patient);
+        peers.retain(|peer| self.set_aside.standing(&peer.id.to_string()) != Standing::Refused);
         let open: Vec<bool> = peers
             .iter()
-            .map(|peer| self.set_aside.standing(&peer.id.to_string()) == Standing::Open)
+            .map(|peer| !self.passes_over(&peer.id.to_string(), patient))
             .collect();
-        // A set-aside never leaves nobody: with no open peer, all are asked.
+        // A rest never leaves nobody: with no open peer, all are asked but the refused.
         if open.contains(&true) {
             let mut open = open.into_iter();
             peers.retain(|peer| {
@@ -4601,7 +6115,6 @@ impl HttpRetriever {
             source_peer_same_top_level = source_trace.same_top_level,
             source_peer_cross_top_level = source_trace.cross_top_level,
             source_peer_unknown_top_level = source_trace.unknown_top_level,
-            extra_blocks = result.extra_blocks.len(),
             bytes = result.requested_block.len(),
             elapsed_ms = elapsed.as_millis()
         );
@@ -4647,9 +6160,7 @@ impl HttpRetriever {
             return;
         }
         for peer in timeout_peers {
-            let rest = self
-                .set_aside
-                .silent(peer, asked_at, BAD_BITSWAP_PROVIDER_TTL);
+            let rest = self.set_aside_silent_peer(peer, asked_at);
             tracing::info!(
                 phase = "bitswap_peer_timeout",
                 cid = %cid,
@@ -4745,8 +6256,10 @@ impl HttpRetriever {
             source_peer_request_mode = candidate.source_trace.request_mode,
             ttl_secs = BAD_BITSWAP_PROVIDER_TTL.as_secs()
         );
-        self.set_aside
-            .rest(&peer.to_string(), BAD_BITSWAP_PROVIDER_TTL);
+        if !current_request_is_patient() {
+            self.set_aside
+                .rest(&peer.to_string(), BAD_BITSWAP_PROVIDER_TTL);
+        }
         true
     }
 
@@ -4755,7 +6268,8 @@ impl HttpRetriever {
         if let Some(client) = client.as_ref() {
             return Ok(client.clone());
         }
-        let spawned = SharedBitswapClient::spawn_with(self.set_aside.clone()).await?;
+        let spawned =
+            SharedBitswapClient::spawn_with(self.set_aside.clone(), self.messages.clone()).await?;
         *client = Some(spawned.clone());
         Ok(spawned)
     }
@@ -4803,7 +6317,7 @@ impl HttpRetriever {
             if let Some(existing) = peers.iter_mut().find(|peer| peer.id == recent.id) {
                 existing.addrs.append(&mut recent.addrs);
                 keep_bitswap_peer_addrs(&mut existing.addrs);
-            } else {
+            } else if !every_provider::asking_beside_others() {
                 session_only_peers.push(recent);
             }
         }
@@ -5072,12 +6586,13 @@ impl HttpRetriever {
 
     async fn recent_bitswap_peers_for_fetch(&self) -> Vec<BitswapPeer> {
         let mut peers = self.recent_bitswap_peers().await;
+        let patient = current_request_is_patient();
         peers.retain(|peer| {
-            let open = self.set_aside.standing(&peer.id.to_string()) == Standing::Open;
-            if !open {
+            let keep = !self.passes_over(&peer.id.to_string(), patient);
+            if !keep {
                 tracing::debug!(peer = %peer.id, "skipping temporarily bad Bitswap session peer");
             }
-            open
+            keep
         });
         peers
     }
@@ -5138,15 +6653,27 @@ impl HttpRetriever {
         let request_context = current_retrieval_request_context();
         let bitswap_command_context =
             BitswapCommandContext::from_retrieval_context(request_context.as_ref(), 0);
+        let asked = peers.iter().map(|peer| peer.id).collect::<Vec<_>>();
         let fetch = async {
             let client = self.shared_bitswap_client().await?;
             client
                 .fetch_with_context(*cid, peers, bitswap_command_context)
                 .await
         };
-        let result = match timeout(session_shortcut_timeout(&peers_for_record), fetch).await {
-            Ok(Ok(Ok(result))) => result,
-            Ok(Ok(Err(err))) => {
+        // Its turn may come late: a peer sends what it was asked for before, and is given up only once it
+        // sends nothing.
+        let fetch = tokio::select! {
+            biased;
+            result = fetch => Some(result),
+            _ = self.messages.quiet(
+                &asked,
+                session_shortcut_timeout(&peers_for_record),
+                BITSWAP_SENDING_PEER_TIMEOUT,
+            ) => None,
+        };
+        let result = match fetch {
+            Some(Ok(Ok(result))) => result,
+            Some(Ok(Err(err))) => {
                 tracing::info!(
                     phase = "bitswap_session_shortcut",
                     cid = %cid,
@@ -5158,7 +6685,7 @@ impl HttpRetriever {
                 );
                 return Ok(None);
             }
-            Ok(Err(err)) => {
+            Some(Err(err)) => {
                 tracing::info!(
                     phase = "bitswap_session_shortcut",
                     cid = %cid,
@@ -5170,7 +6697,7 @@ impl HttpRetriever {
                 );
                 return Ok(None);
             }
-            Err(_) => {
+            None => {
                 tracing::info!(
                     phase = "bitswap_session_shortcut",
                     cid = %cid,
@@ -5230,7 +6757,6 @@ impl HttpRetriever {
             source_peer_same_top_level = source_trace.same_top_level,
             source_peer_cross_top_level = source_trace.cross_top_level,
             source_peer_unknown_top_level = source_trace.unknown_top_level,
-            extra_blocks = result.extra_blocks.len(),
             bytes = result.requested_block.len(),
             elapsed_ms = elapsed.as_millis()
         );
@@ -5370,7 +6896,6 @@ impl HttpRetriever {
             .await;
         }
         let requested_block_count = result.requested_blocks.len();
-        let extra_block_count = result.extra_blocks.len();
         let source_peer = result.source_peer;
         let source_transport = result.source_transport;
         let delivery = result.delivery;
@@ -5417,7 +6942,6 @@ impl HttpRetriever {
             source_peer_cross_top_level = source_trace.cross_top_level,
             source_peer_unknown_top_level = source_trace.unknown_top_level,
             requested_blocks = requested_block_count,
-            extra_blocks = extra_block_count,
             bytes = blocks.values().map(|block| block.data().len()).sum::<usize>(),
             elapsed_ms = elapsed.as_millis()
         );
@@ -5437,11 +6961,7 @@ impl HttpRetriever {
             }
             return;
         };
-        let rest = self.set_aside.silent(
-            &peer.id.to_string(),
-            Instant::now(),
-            BAD_BITSWAP_PROVIDER_TTL,
-        );
+        let rest = self.set_aside_silent_peer(&peer.id.to_string(), Instant::now());
         tracing::info!(
             phase = "bitswap_peer_timeout",
             cid = %cid,
@@ -5452,18 +6972,7 @@ impl HttpRetriever {
     }
 
     async fn store_bitswap_result(&self, cid: &Cid, result: BitswapFetchResult) -> Result<Block> {
-        let BitswapFetchResult {
-            requested_block,
-            extra_blocks,
-            ..
-        } = result;
-        for (extra_cid, extra_data) in extra_blocks {
-            if extra_cid != *cid {
-                let _ = self
-                    .store_block_with_trace(extra_cid, extra_data, "bitswap_extra", false)
-                    .await;
-            }
-        }
+        let BitswapFetchResult { requested_block, .. } = result;
         let bytes = self
             .store_block_with_trace(*cid, requested_block, "bitswap", true)
             .await?;
@@ -5475,17 +6984,8 @@ impl HttpRetriever {
         result: BitswapFetchBatchResult,
     ) -> Result<HashMap<Cid, Block>> {
         let BitswapFetchBatchResult {
-            requested_blocks,
-            extra_blocks,
-            ..
+            requested_blocks, ..
         } = result;
-        for (extra_cid, extra_data) in extra_blocks {
-            if !requested_blocks.contains_key(&extra_cid) {
-                let _ = self
-                    .store_block_with_trace(extra_cid, extra_data, "bitswap_extra", false)
-                    .await;
-            }
-        }
 
         let mut blocks = HashMap::with_capacity(requested_blocks.len());
         for (cid, data) in requested_blocks {
@@ -5512,7 +7012,7 @@ impl HttpRetriever {
             (bytes, result)
         })
         .await
-        .map_err(|err| RetrievalError::Bitswap(format!("block store task failed: {err}")))?;
+        .map_err(|err| RetrievalError::StoreTask(err.to_string()))?;
         match result {
             Ok(()) => {
                 tracing::info!(
@@ -5678,9 +7178,10 @@ fn shared_block_fetch_result(
 ) -> Result<(Block, RetrievalSource)> {
     match result.as_ref() {
         Ok((block, source)) => Ok((block.clone(), *source)),
-        Err(err) => Err(RetrievalError::Bitswap(format!(
-            "coalesced block fetch failed: {err}"
-        ))),
+        Err((kind, message)) => Err(RetrievalError::Shared {
+            kind: *kind,
+            message: message.clone(),
+        }),
     }
 }
 
@@ -5703,6 +7204,11 @@ impl FetchingBlockProvider {
 
     pub fn stats(&self) -> RetrievalStats {
         self.stats.snapshot()
+    }
+
+    /// The store this provider keeps fetched blocks in.
+    pub fn block_store(&self) -> &SqliteBlockStore {
+        &self.store
     }
 
     /// The same provider with its block reads and writes confined to
@@ -6478,6 +7984,18 @@ fn http_provider_score_key(base: &Url) -> Option<String> {
     Some(key)
 }
 
+/// How long a request to an HTTP provider may go unanswered before a second source is started
+/// beside it, given the provider's usual time to serve a block: four times that, never under one
+/// second and never over five; a provider with no usual time yet gets a second and a half.
+fn http_provider_late_after_for_usual_elapsed(usual: Option<Duration>) -> Duration {
+    match usual {
+        Some(usual) => usual
+            .saturating_mul(HTTP_PROVIDER_LATE_AFTER_USUAL_TIMES)
+            .clamp(HTTP_PROVIDER_LATE_AFTER_MIN, HTTP_PROVIDER_LATE_AFTER_MAX),
+        None => HTTP_PROVIDER_LATE_AFTER_UNSCORED,
+    }
+}
+
 fn http_provider_scoring_enabled() -> bool {
     std::env::var_os(DISABLE_HTTP_PROVIDER_SCORING_ENV).is_none()
 }
@@ -6486,12 +8004,14 @@ fn single_http_provider_self_hedge_enabled() -> bool {
     std::env::var_os(DISABLE_SINGLE_HTTP_SELF_HEDGE_ENV).is_none()
 }
 
-#[cfg(test)]
-fn single_http_provider_self_hedge_after() -> Duration {
-    std::env::var_os(SINGLE_HTTP_SELF_HEDGE_AFTER_MS_ENV)
+/// The delay `ORIVON_IPFS_SINGLE_HTTP_SELF_HEDGE_AFTER_MS` sets, from the variable's value; `None`
+/// when it is unset or is not a number of milliseconds.
+fn single_http_provider_self_hedge_after_override(
+    value: Option<&std::ffi::OsStr>,
+) -> Option<Duration> {
+    value
         .and_then(|value| value.to_string_lossy().parse::<u64>().ok())
         .map(Duration::from_millis)
-        .unwrap_or(SINGLE_HTTP_PROVIDER_SELF_HEDGE_AFTER)
 }
 
 fn single_http_provider_self_hedge_min_score() -> Option<Duration> {
@@ -6650,12 +8170,14 @@ fn http_provider_server_error_status(err: &RetrievalError) -> Option<u16> {
     }
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn silent() -> RetrievalError {
-    RetrievalError::HttpClient(orivon_ipfs_namesys::wasi_http::WasiHttpError::Timeout)
+    RetrievalError::HttpClient(WasiHttpError::Timeout)
 }
 
+#[cfg(not(target_os = "wasi"))]
 fn too_slow() -> RetrievalError {
-    RetrievalError::HttpClient(orivon_ipfs_namesys::wasi_http::WasiHttpError::TooSlow)
+    RetrievalError::HttpClient(WasiHttpError::TooSlow)
 }
 
 /// `Retry-After` in seconds; its date form is ignored.
@@ -6684,39 +8206,43 @@ enum HttpProviderFailure {
     NotTheServers,
 }
 
+/// The server answered that it does not have the block, which asking it again does not change.
+fn says_block_is_missing(err: &RetrievalError) -> bool {
+    let missing = |status: u16| matches!(status, 404 | 410 | 451);
+    match err {
+        RetrievalError::HttpStatus(status) => missing(*status),
+        #[cfg(not(target_os = "wasi"))]
+        RetrievalError::Http(err) => err.status().is_some_and(|status| missing(status.as_u16())),
+        _ => false,
+    }
+}
+
 impl HttpProviderFailure {
     fn of(err: &RetrievalError) -> Self {
-        let block_only = |status: u16| matches!(status, 404 | 410 | 451);
         match err {
+            err if says_block_is_missing(err) => Self::NotTheServers,
             RetrievalError::Core(
                 CoreError::HashMismatch { .. } | CoreError::BlockTooLarge { .. },
             )
             | RetrievalError::HttpClient(
-                orivon_ipfs_namesys::wasi_http::WasiHttpError::TooLarge(_),
+                WasiHttpError::TooLarge(_),
             ) => Self::WrongBytes,
             RetrievalError::Core(_)
             | RetrievalError::Store(_)
+            | RetrievalError::StoreTask(_)
+            | RetrievalError::LimiterClosed(_)
             | RetrievalError::Url(_)
-            | RetrievalError::HttpClient(orivon_ipfs_namesys::wasi_http::WasiHttpError::TooSlow) => {
+            | RetrievalError::HttpClient(WasiHttpError::TooSlow) => {
                 Self::NotTheServers
             }
-            RetrievalError::HttpStatus(status) if block_only(*status) => Self::NotTheServers,
             RetrievalError::HttpClient(
-                orivon_ipfs_namesys::wasi_http::WasiHttpError::Certificate(_),
+                WasiHttpError::Certificate(_),
             ) => Self::CertificateRefused,
             #[cfg(not(target_os = "wasi"))]
             RetrievalError::Http(err)
                 if orivon_ipfs_namesys::extra_roots::is_certificate_refusal(err) =>
             {
                 Self::CertificateRefused
-            }
-            #[cfg(not(target_os = "wasi"))]
-            RetrievalError::Http(err)
-                if err
-                    .status()
-                    .is_some_and(|status| block_only(status.as_u16())) =>
-            {
-                Self::NotTheServers
             }
             RetrievalError::HttpRetryLater { after, .. } => Self::MayPass {
                 retry_after: Some(*after),
@@ -7602,11 +9128,9 @@ fn has_bitswap_provider_candidate(providers: &[Provider]) -> bool {
     providers.iter().any(|provider| {
         provider.id.is_some()
             && provider.addrs.iter().any(|addr| {
-                let mut parts = addr.split('/').filter(|part| !part.is_empty());
-                !parts.any(|part| matches!(part, "http" | "https"))
-                    && !addr
-                        .parse::<Multiaddr>()
-                        .is_ok_and(|addr| Transports::BUILD.lacks(&addr))
+                !addr
+                    .parse::<Multiaddr>()
+                    .is_ok_and(|addr| Transports::BUILD.lacks(&addr))
             })
     })
 }
@@ -7850,8 +9374,11 @@ struct BitswapPeerTarget {
 enum BitswapPeerFailureKind {
     /// The peer answered that it lacks the blocks.
     DontHave,
+    /// No connection to the peer: none in time, or every dial failed.
     ConnectionTimeout,
     ReadTimeout,
+    /// The peer answered with a block whose bytes do not hash to its CID.
+    Forged,
     Other,
 }
 
@@ -7993,6 +9520,13 @@ impl BitswapProtocolFailure {
             detail,
         }
     }
+
+    fn forged(detail: String) -> Self {
+        Self {
+            kind: BitswapPeerFailureKind::Forged,
+            detail,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -8005,7 +9539,6 @@ struct BitswapPeerFailure {
 #[derive(Clone)]
 struct BitswapFetchResult {
     requested_block: Vec<u8>,
-    extra_blocks: Vec<(Cid, Vec<u8>)>,
     source_peer: Option<PeerId>,
     source_transport: Option<&'static str>,
     source_addr: Option<Multiaddr>,
@@ -8015,7 +9548,6 @@ struct BitswapFetchResult {
 #[derive(Clone, Debug)]
 struct BitswapFetchBatchResult {
     requested_blocks: HashMap<Cid, Vec<u8>>,
-    extra_blocks: Vec<(Cid, Vec<u8>)>,
     source_peer: Option<PeerId>,
     source_transport: Option<&'static str>,
     source_addr: Option<Multiaddr>,
@@ -8024,7 +9556,9 @@ struct BitswapFetchBatchResult {
 
 struct BitswapFetchResults {
     requested_blocks: HashMap<Cid, Vec<u8>>,
-    extra_blocks: Vec<(Cid, Vec<u8>)>,
+    /// The peer answered a want with bytes that are not the block, or one over the size limit (see
+    /// `collect_bitswap_results`).
+    forged: bool,
 }
 
 #[derive(Clone)]
@@ -8159,17 +9693,17 @@ struct ConnectionErrorBackoff {
 impl SharedBitswapClient {
     #[cfg(test)]
     async fn spawn() -> Result<Self> {
-        Self::spawn_with(SetAside::default()).await
+        Self::spawn_with(SetAside::default(), MessageRoom::default()).await
     }
 
     /// `set_aside` is told of the peers that answer.
-    async fn spawn_with(set_aside: SetAside) -> Result<Self> {
+    async fn spawn_with(set_aside: SetAside, messages: MessageRoom) -> Result<Self> {
         let swarm = build_bitswap_swarm().await?;
         let mut control = swarm.behaviour().stream.new_control();
         let incoming = accept_bitswap_streams(&mut control)?;
         let (commands, receiver) = mpsc::channel(64);
         tokio::spawn(run_shared_bitswap_swarm(
-            swarm, control, incoming, receiver, set_aside,
+            swarm, control, incoming, receiver, messages, set_aside,
         ));
         Ok(Self { commands })
     }
@@ -8182,7 +9716,6 @@ impl SharedBitswapClient {
                 .requested_blocks
                 .remove(&cid)
                 .expect("single-CID Bitswap batch omitted requested block"),
-            extra_blocks: result.extra_blocks,
             source_peer: result.source_peer,
             source_transport: result.source_transport,
             source_addr: result.source_addr,
@@ -8204,7 +9737,6 @@ impl SharedBitswapClient {
                 .requested_blocks
                 .remove(&cid)
                 .expect("single-CID Bitswap batch omitted requested block"),
-            extra_blocks: result.extra_blocks,
             source_peer: result.source_peer,
             source_transport: result.source_transport,
             source_addr: result.source_addr,
@@ -8374,10 +9906,10 @@ async fn run_shared_bitswap_swarm(
     control: StreamControl,
     incoming: Vec<IncomingStreams>,
     mut commands: mpsc::Receiver<BitswapCommand>,
+    messages: MessageRoom,
     set_aside: SetAside,
 ) {
     let mut incoming = select_all(incoming);
-    let messages = MessageRoom::default();
     let mut peer_streams = PeerStreams::new(BITSWAP_INCOMING_STREAM_READ_TIMEOUT, messages.clone());
     let mut fetches = FuturesUnordered::<BoxFuture<'static, Vec<Cid>>>::new();
     let mut pending_incoming = HashMap::<Cid, Vec<PendingIncomingBitswapResult>>::new();
@@ -8385,6 +9917,7 @@ async fn run_shared_bitswap_swarm(
     let mut connected_peers = HashMap::<PeerId, usize>::new();
     let mut connection_waiters = HashMap::<PeerId, Vec<oneshot::Sender<()>>>::new();
     let mut connection_wait_started = HashMap::<PeerId, Instant>::new();
+    let mut dialling = HashMap::<ConnectionId, PeerId>::new();
     let mut preconnect_waiters = Vec::<HeldPreconnectWaiter>::new();
     let mut connection_error_backoff = HashMap::<PeerId, ConnectionErrorBackoff>::new();
     let mut connection_dial_contexts = HashMap::<PeerId, BitswapDialContext>::new();
@@ -8510,9 +10043,11 @@ async fn run_shared_bitswap_swarm(
                         let peer_id = dial.peer;
                         let addr = dial.addr;
                         let transport = bitswap_transport_label(&addr);
-                        let dial_addr = addr.with_p2p(peer_id).unwrap_or_else(|addr| addr);
-                        match swarm.dial(dial_addr) {
+                        let dial = DialOpts::from(addr.with_p2p(peer_id).unwrap_or_else(|addr| addr));
+                        let dial_id = dial.connection_id();
+                        match swarm.dial(dial) {
                             Ok(()) => {
+                                dialling.insert(dial_id, peer_id);
                                 started_dial_peers.insert(peer_id);
                                 connection_dial_contexts.insert(peer_id, dial_context.clone());
                             }
@@ -8699,9 +10234,11 @@ async fn run_shared_bitswap_swarm(
                     let peer_id = dial.peer;
                     let addr = dial.addr;
                     let transport = bitswap_transport_label(&addr);
-                    let dial_addr = addr.with_p2p(peer_id).unwrap_or_else(|addr| addr);
-                    match swarm.dial(dial_addr) {
+                    let dial = DialOpts::from(addr.with_p2p(peer_id).unwrap_or_else(|addr| addr));
+                    let dial_id = dial.connection_id();
+                    match swarm.dial(dial) {
                         Ok(()) => {
+                            dialling.insert(dial_id, peer_id);
                             started_dial_peers.insert(peer_id);
                             connection_dial_contexts.insert(peer_id, dial_context.clone());
                         }
@@ -8846,7 +10383,6 @@ async fn run_shared_bitswap_swarm(
                                 let block_len = result.requested_block.len();
                                 let batch_result = BitswapFetchBatchResult {
                                     requested_blocks: HashMap::from([(cid, result.requested_block)]),
-                                    extra_blocks: result.extra_blocks,
                                     source_peer: result.source_peer,
                                     source_transport: result.source_transport,
                                     source_addr: result.source_addr,
@@ -8934,12 +10470,13 @@ async fn run_shared_bitswap_swarm(
                 match event {
                     SwarmEvent::ConnectionEstablished {
                         peer_id,
+                        connection_id,
                         endpoint,
                         num_established,
                         concurrent_dial_errors,
                         established_in,
-                        ..
                     } => {
+                        dialling.remove(&connection_id);
                         *connected_peers.entry(peer_id).or_default() += 1;
                         connection_dial_contexts.remove(&peer_id);
                         let wait_elapsed_ms = connection_wait_started
@@ -9005,8 +10542,12 @@ async fn run_shared_bitswap_swarm(
                             }
                         }
                     }
-                    SwarmEvent::OutgoingConnectionError { peer_id, error, .. } => {
+                    SwarmEvent::OutgoingConnectionError { connection_id, peer_id, error } => {
                         let error_detail = format_error_detail(&error);
+                        if let Some(peer) = last_dial_failed(&mut dialling, connection_id) {
+                            connection_waiters.remove(&peer);
+                            connection_wait_started.remove(&peer);
+                        }
                         if let Some(peer_id) = peer_id {
                             let dial_context = connection_dial_contexts.get(&peer_id);
                             record_dial_error(&dial_errors, peer_id, error_detail.clone()).await;
@@ -9066,6 +10607,15 @@ async fn run_shared_bitswap_swarm(
             else => break,
         }
     }
+}
+
+/// The peer that a failed dial leaves with no other dial under way, so that no connection to it is coming.
+fn last_dial_failed(
+    dialling: &mut HashMap<ConnectionId, PeerId>,
+    failed: ConnectionId,
+) -> Option<PeerId> {
+    let peer = dialling.remove(&failed)?;
+    (!dialling.values().any(|other| *other == peer)).then_some(peer)
 }
 
 fn prune_connection_waiters(
@@ -9594,10 +11144,19 @@ fn bitswap_behaviour(
             format!("orivon-ipfs/{}", env!("CARGO_PKG_VERSION")),
             public_key,
         )),
-        ping: ping::Behaviour::new(ping::Config::new()),
+        ping: ping::Behaviour::new(ping::Config::new().with_interval(BITSWAP_PING_INTERVAL)),
         limits: connection_limits::Behaviour::new(bitswap_connection_limits()),
         relay_client,
     }
+}
+
+/// A stream is asked for with one protocol, and what is asked on it leaves with its first bytes: a want
+/// costs one round trip, not one for the protocol's name and one for itself. A peer that does not speak
+/// the protocol says so on the first read.
+fn bitswap_swarm_config(config: libp2p::swarm::Config) -> libp2p::swarm::Config {
+    config
+        .with_idle_connection_timeout(BITSWAP_IDLE_CONNECTION_TIMEOUT)
+        .with_substream_upgrade_protocol_override(upgrade::Version::V1Lazy)
 }
 
 #[cfg(not(target_os = "wasi"))]
@@ -9623,7 +11182,7 @@ async fn build_bitswap_swarm() -> Result<libp2p::Swarm<BitswapBehaviour>> {
         .map_err(|err| RetrievalError::Bitswap(err.to_string()))?
         .with_behaviour(|key, relay_client| bitswap_behaviour(key.public(), relay_client))
         .map_err(|err| RetrievalError::Bitswap(err.to_string()))?
-        .with_swarm_config(|cfg| cfg.with_idle_connection_timeout(BITSWAP_IDLE_CONNECTION_TIMEOUT))
+        .with_swarm_config(bitswap_swarm_config)
         .with_connection_timeout(BITSWAP_CONNECTION_TIMEOUT)
         .build();
     Ok(swarm)
@@ -9670,10 +11229,9 @@ async fn build_bitswap_swarm() -> Result<libp2p::Swarm<BitswapBehaviour>> {
         .map(|either, _| either.into_inner());
     let transport = TransportTimeout::new(transport, BITSWAP_CONNECTION_TIMEOUT).boxed();
 
-    let swarm_cfg = libp2p::swarm::Config::with_executor(|fut| {
+    let swarm_cfg = bitswap_swarm_config(libp2p::swarm::Config::with_executor(|fut| {
         tokio::spawn(fut);
-    })
-    .with_idle_connection_timeout(BITSWAP_IDLE_CONNECTION_TIMEOUT);
+    }));
 
     Ok(libp2p::Swarm::new(
         transport,
@@ -10205,7 +11763,7 @@ fn provider_dns_ip_names(providers: &[Provider], dnsaddr_cache: &DnsaddrCache) -
                 vec![addr.clone()]
             }
         })
-        .filter(|addr| !websocket_multiaddr(addr))
+        .filter(|addr| !keeps_its_name(addr))
         .filter_map(|addr| dns_multiaddr_name(&addr))
         .collect::<BTreeSet<_>>()
         .into_iter()
@@ -10296,7 +11854,7 @@ async fn prefetch_bitswap_dns_expansions(
                 vec![addr.clone()]
             }
         })
-        .filter(|addr| !websocket_multiaddr(addr))
+        .filter(|addr| !keeps_its_name(addr))
         .filter_map(|addr| dns_multiaddr_name(&addr))
         .filter(|host| !dns_ip_cache.contains_key(host))
         .collect::<BTreeSet<_>>()
@@ -10482,7 +12040,7 @@ async fn expand_provider_multiaddrs(
 
     let mut expanded = Vec::new();
     for addr in expanded_dnsaddr {
-        if websocket_multiaddr(&addr) {
+        if keeps_its_name(&addr) {
             expanded.push(addr);
             continue;
         }
@@ -10583,10 +12141,14 @@ fn dnsaddr_host(addr: &str) -> Option<&str> {
     }
 }
 
-fn websocket_multiaddr(addr: &str) -> bool {
+/// Whether the name in `addr` is not looked up here: a WebSocket is dialled by it, and an address of a
+/// transport this build lacks is not dialled.
+fn keeps_its_name(addr: &str) -> bool {
     Multiaddr::from_str(addr).is_ok_and(|addr| {
-        addr.iter()
-            .any(|protocol| matches!(protocol, Protocol::Ws(_) | Protocol::Wss(_)))
+        Transports::BUILD.lacks(&addr)
+            || addr
+                .iter()
+                .any(|protocol| matches!(protocol, Protocol::Ws(_) | Protocol::Wss(_)))
     })
 }
 
@@ -10677,6 +12239,16 @@ fn analyze_bitswap_multiaddr(
         .map_or(Ok((peer_id, multiaddr, features)), |reason| {
             Err((reason, features))
         })
+}
+
+/// Whether a lookup named nobody but peers that are being asked already: no other peer this build can
+/// dial, and no HTTP server.
+fn names_nobody_new(providers: &[Provider], asked: &[PeerId]) -> bool {
+    providers.iter().all(|provider| {
+        let peer = provider.id.as_deref().and_then(parse_peer_id);
+        let is_asked = peer.is_some_and(|peer| asked.contains(&peer));
+        provider.http_urls.is_empty() && (is_asked || !Transports::BUILD.usable(provider))
+    })
 }
 
 fn parse_peer_id(id: &str) -> Option<PeerId> {
@@ -10807,6 +12379,34 @@ fn sort_bitswap_peers_by_addr_score(peers: &mut [BitswapPeer]) {
     });
 }
 
+/// A block under a hash this node cannot check (blake2b-256, blake3, sha2-512) is neither fetched nor
+/// judged: its bytes cannot be told from forged ones, so what a peer sends for it proves nothing and a
+/// pin would wait for it for ever. Refused before any lookup, any peer or any mark.
+fn refuse_unverifiable_hash(cid: &Cid) -> Result<()> {
+    if can_verify_hash(cid) {
+        return Ok(());
+    }
+    Err(RetrievalError::Core(CoreError::UnsupportedHash(
+        cid.hash().code(),
+    )))
+}
+
+/// The failure of a retry that came after `initial` failed. A retry that failed for a reason asking again
+/// cannot mend (this node's store, a URL) is that failure, with its class; any other keeps both in its
+/// words and is classed by them.
+fn failure_after_retry(
+    initial: &RetrievalError,
+    retry: RetrievalError,
+    what: &str,
+) -> RetrievalError {
+    if retry.kind() == FetchFailureKind::Final {
+        return retry;
+    }
+    RetrievalError::Bitswap(format!(
+        "initial provider retrieval failed ({initial}); {what} failed ({retry})"
+    ))
+}
+
 fn should_refresh_providers_after_failure(err: &RetrievalError) -> bool {
     matches!(
         err,
@@ -10915,21 +12515,22 @@ struct LimitedResponseByteStats {
     first_chunk_elapsed: Option<Duration>,
 }
 
+/// The body of `response`, every chunk of it touching `progress`.
 #[cfg(not(target_os = "wasi"))]
 async fn limited_response_bytes(
     response: reqwest::Response,
     max_size: usize,
-    silence: Duration,
+    progress: Option<&ProgressMark>,
 ) -> Result<LimitedResponseBytes> {
     let started = Instant::now();
     let mut stream = response.bytes_stream();
     let mut body = Vec::new();
     let mut first_chunk_elapsed = None;
-    while let Some(chunk) = timeout(silence, stream.next())
-        .await
-        .map_err(|_| silent())?
-    {
+    while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
+        if let Some(progress) = progress {
+            progress.touch();
+        }
         first_chunk_elapsed.get_or_insert_with(|| started.elapsed());
         if body.len().saturating_add(chunk.len()) > max_size {
             return Err(RetrievalError::Core(CoreError::BlockTooLarge {
@@ -10988,7 +12589,6 @@ async fn collect_incoming_bitswap_batch(
     let cid_summary = tracing::enabled!(tracing::Level::INFO).then(|| format_cids(&cids));
     let wanted = cids.iter().copied().collect::<BTreeSet<_>>();
     let mut requested_blocks = HashMap::new();
-    let mut extra_blocks = Vec::new();
     let mut source_peer = None;
     let mut source_transport = None;
     let mut source_addr = None;
@@ -11025,11 +12625,8 @@ async fn collect_incoming_bitswap_batch(
         for (cid, data) in result.requested_blocks {
             if wanted.contains(&cid) {
                 requested_blocks.entry(cid).or_insert(data);
-            } else {
-                extra_blocks.push((cid, data));
             }
         }
-        extra_blocks.extend(result.extra_blocks);
     }
 
     if cid_count > 1 {
@@ -11040,7 +12637,6 @@ async fn collect_incoming_bitswap_batch(
             cid_count,
             requested_blocks = requested_blocks.len(),
             missing_blocks = wanted.len().saturating_sub(requested_blocks.len()),
-            extra_blocks = extra_blocks.len(),
             source_peer = %source_peer.map(|peer| peer.to_string()).unwrap_or_default(),
             source_transport = source_transport.unwrap_or("unknown"),
             source_peer_remote_addr = %source_addr
@@ -11054,7 +12650,6 @@ async fn collect_incoming_bitswap_batch(
     }
     Ok(BitswapFetchBatchResult {
         requested_blocks,
-        extra_blocks,
         source_peer,
         source_transport,
         source_addr,
@@ -11116,8 +12711,17 @@ async fn fetch_bitswap_batch_over_outgoing_streams(
                 return Ok(data);
             }
             Err(err) => {
-                if err.kind == BitswapPeerFailureKind::DontHave {
-                    set_aside.answered(&err.id.to_string());
+                match err.kind {
+                    BitswapPeerFailureKind::DontHave => set_aside.answered(&err.id.to_string()),
+                    BitswapPeerFailureKind::Forged => {
+                        tracing::info!(
+                            phase = "bitswap_peer_forged_block",
+                            cid = %primary_cid,
+                            peer = %err.id
+                        );
+                        set_aside.refuse(&err.id.to_string());
+                    }
+                    _ => {}
                 }
                 failures.push(err);
             }
@@ -11283,67 +12887,42 @@ async fn request_bitswap_blocks_after_connection(
 
     if let Some(connection_ready) = connection_ready {
         cancel_trace.set_stage("waiting_connection");
-        match timeout(connection_ready_timeout, connection_ready).await {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                tracing::info!(
-                    phase = "bitswap_peer_attempt",
-                    cid = %primary_cid,
-                    cids = %cid_summary.as_deref().unwrap_or(""),
-                    cid_count,
-                    peer = %peer_id,
-                    ok = false,
-                    failure_kind = "connection_waiter_dropped",
-                    prefer_want_have,
-                    force_want_block,
-                    force_want_have,
-                    connection_ready_timeout_ms = connection_ready_timeout.as_millis(),
-                    want_have_timeout_ms = request_timeouts.want_have.as_millis(),
-                    stream_read_timeout_ms = request_timeouts.stream_read.as_millis(),
-                    elapsed_ms = attempt_started.elapsed().as_millis()
-                );
-                let failure = BitswapPeerFailure {
-                    id: peer_id,
-                    kind: BitswapPeerFailureKind::Other,
-                    detail: format!(
-                        "{peer_id}: bitswap connection waiter was dropped before connection"
-                    ),
-                };
-                cancel_trace.complete();
-                return Err(failure);
-            }
-            Err(_) => {
-                let recent_dial_errors = recent_dial_errors(&dial_errors, peer_id).await;
-                tracing::info!(
-                    phase = "bitswap_peer_attempt",
-                    cid = %primary_cid,
-                    cids = %cid_summary.as_deref().unwrap_or(""),
-                    cid_count,
-                    peer = %peer_id,
-                    ok = false,
-                    failure_kind = "connection_timeout",
-                    prefer_want_have,
-                    force_want_block,
-                    force_want_have,
-                    connection_ready_timeout_ms = connection_ready_timeout.as_millis(),
-                    want_have_timeout_ms = request_timeouts.want_have.as_millis(),
-                    stream_read_timeout_ms = request_timeouts.stream_read.as_millis(),
-                    elapsed_ms = attempt_started.elapsed().as_millis()
-                );
-                let failure = BitswapPeerFailure {
-                    id: peer_id,
-                    kind: BitswapPeerFailureKind::ConnectionTimeout,
-                    detail: format!(
-                        "{}: bitswap connection was not established within {}ms; addrs={}; recent_dial_errors={}",
-                        peer_id,
-                        connection_ready_timeout.as_millis(),
-                        format_multiaddrs(&addrs),
-                        recent_dial_errors
-                    ),
-                };
-                cancel_trace.complete();
-                return Err(failure);
-            }
+        let unconnected = match timeout(connection_ready_timeout, connection_ready).await {
+            Ok(Ok(())) => None,
+            Ok(Err(_)) => Some(("connection_failed", "by any dial".to_owned())),
+            Err(_) => Some((
+                "connection_timeout",
+                format!("within {}ms", connection_ready_timeout.as_millis()),
+            )),
+        };
+        if let Some((failure_kind, how)) = unconnected {
+            let recent_dial_errors = recent_dial_errors(&dial_errors, peer_id).await;
+            tracing::info!(
+                phase = "bitswap_peer_attempt",
+                cid = %primary_cid,
+                cids = %cid_summary.as_deref().unwrap_or(""),
+                cid_count,
+                peer = %peer_id,
+                ok = false,
+                failure_kind,
+                prefer_want_have,
+                force_want_block,
+                force_want_have,
+                connection_ready_timeout_ms = connection_ready_timeout.as_millis(),
+                want_have_timeout_ms = request_timeouts.want_have.as_millis(),
+                stream_read_timeout_ms = request_timeouts.stream_read.as_millis(),
+                elapsed_ms = attempt_started.elapsed().as_millis()
+            );
+            let failure = BitswapPeerFailure {
+                id: peer_id,
+                kind: BitswapPeerFailureKind::ConnectionTimeout,
+                detail: format!(
+                    "{peer_id}: bitswap connection was not established {how}; addrs={}; recent_dial_errors={recent_dial_errors}",
+                    format_multiaddrs(&addrs),
+                ),
+            };
+            cancel_trace.complete();
+            return Err(failure);
         }
     }
     cancel_trace.set_stage("requesting_blocks");
@@ -11397,7 +12976,6 @@ async fn request_bitswap_blocks_after_connection(
                 source_transport = result.source_transport.unwrap_or("unknown"),
                 bytes = requested_bytes,
                 requested_blocks = result.requested_blocks.len(),
-                extra_blocks = result.extra_blocks.len(),
                 elapsed_ms = attempt_started.elapsed().as_millis()
             );
         }
@@ -11428,6 +13006,7 @@ fn bitswap_peer_failure_kind_label(kind: BitswapPeerFailureKind) -> &'static str
     match kind {
         BitswapPeerFailureKind::ConnectionTimeout => "connection_timeout",
         BitswapPeerFailureKind::ReadTimeout => "read_timeout",
+        BitswapPeerFailureKind::Forged => "forged",
         BitswapPeerFailureKind::DontHave => "dont_have",
         BitswapPeerFailureKind::Other => "other",
     }
@@ -11494,7 +13073,6 @@ async fn request_bitswap_blocks(
                         current_peer_connection(&peer_transports, peer_id).await;
                     return Ok(BitswapFetchBatchResult {
                         requested_blocks: HashMap::from([(primary_cid, result.requested_block)]),
-                        extra_blocks: result.extra_blocks,
                         source_peer: Some(peer_id),
                         source_transport,
                         source_addr,
@@ -11533,7 +13111,6 @@ async fn request_bitswap_blocks(
                     current_peer_connection(&peer_transports, peer_id).await;
                 return Ok(BitswapFetchBatchResult {
                     requested_blocks: result.requested_blocks,
-                    extra_blocks: result.extra_blocks,
                     source_peer: Some(peer_id),
                     source_transport,
                     source_addr,
@@ -11553,7 +13130,10 @@ async fn request_bitswap_blocks(
         }
     }
     let has = |kind| failures.iter().any(|failure| failure.kind == kind);
-    let kind = if has(BitswapPeerFailureKind::DontHave) {
+    // A forger is told by what it sent, whatever it says or leaves unsaid on another protocol.
+    let kind = if has(BitswapPeerFailureKind::Forged) {
+        BitswapPeerFailureKind::Forged
+    } else if has(BitswapPeerFailureKind::DontHave) {
         BitswapPeerFailureKind::DontHave
     } else if has(BitswapPeerFailureKind::ReadTimeout) {
         BitswapPeerFailureKind::ReadTimeout
@@ -11677,7 +13257,8 @@ where
     let has_dont_have = response.has_presence(cid, BLOCK_PRESENCE_DONT_HAVE);
     let has_have = response.has_presence(cid, BLOCK_PRESENCE_HAVE);
     let presence_count = response.block_presences.len();
-    if let Some(result) = collect_bitswap_result(cid, response.blocks) {
+    let (collected, forged) = collect_bitswap_result_checked(cid, response.blocks);
+    if let Some(result) = collected {
         tracing::info!(
             phase = "bitswap_want_have_probe",
             cid = %cid,
@@ -11697,12 +13278,18 @@ where
             has_have,
             has_dont_have,
             presence_count,
-            extra_blocks = result.extra_blocks.len(),
             bytes = result.requested_block.len(),
             elapsed_ms = started.elapsed().as_millis()
         );
         let _ = write_bitswap_cancel(stream, cid).await;
         return Ok(result);
+    }
+    if forged {
+        return Err(WantHaveFailure::TryOtherProtocols(
+            BitswapProtocolFailure::forged(format!(
+                "{protocol_name}: a block's bytes do not hash to its CID"
+            )),
+        ));
     }
     if has_dont_have {
         tracing::info!(
@@ -11797,7 +13384,6 @@ where
     };
     Ok(BitswapFetchResult {
         requested_block,
-        extra_blocks: results.extra_blocks,
         source_peer: None,
         source_transport: None,
         source_addr: None,
@@ -11820,21 +13406,24 @@ where
             "{protocol_name}: write failed: {err}"
         )));
     }
-    let answer = read_bitswap_answer(stream, cids, room);
-    let answer = timeout(stream_read_timeout, answer).await;
+    let answer = tokio::select! {
+        biased;
+        answer = read_bitswap_answer(stream, cids, room) => Some(answer),
+        _ = room.quiet(stream_read_timeout, BITSWAP_SENDING_PEER_TIMEOUT) => None,
+    };
     let blocks = match answer {
-        Ok(Ok(BitswapAnswer::Blocks(blocks))) => blocks,
-        Ok(Ok(BitswapAnswer::DontHave)) => {
+        Some(Ok(BitswapAnswer::Blocks(blocks))) => blocks,
+        Some(Ok(BitswapAnswer::DontHave)) => {
             return Err(BitswapProtocolFailure::dont_have(format!(
                 "{protocol_name}: peer returned DONT_HAVE"
             )))
         }
-        Ok(Err(err)) => {
+        Some(Err(err)) => {
             return Err(BitswapProtocolFailure::other(format!(
                 "{protocol_name}: read failed: {err}"
             )))
         }
-        Err(_) => {
+        None => {
             return Err(BitswapProtocolFailure::read_timeout(format!(
                 "{protocol_name}: read timed out"
             )))
@@ -11844,6 +13433,11 @@ where
     if results.requested_blocks.len() == cids.len() {
         let _ = write_bitswap_cancels(stream, cids).await;
         return Ok(results);
+    }
+    if results.forged {
+        return Err(BitswapProtocolFailure::forged(format!(
+            "{protocol_name}: a block's bytes do not hash to its CID"
+        )));
     }
     Err(BitswapProtocolFailure::other(format!(
         "{protocol_name}: no valid block returned"
@@ -11971,7 +13565,7 @@ where
 {
     let len = read_length(io, MAX_BITSWAP_MESSAGE).await?;
     let taken = room.take(len).await;
-    let bytes = read_announced(io, len).await?;
+    let bytes = read_announced(io, len, room).await?;
     let message = BitswapMessage::decode(bytes.as_slice()).map_err(invalid_data)?;
     Ok(BitswapResponse {
         taken: Some(taken),
@@ -11985,12 +13579,14 @@ fn decode_bitswap_response(message: BitswapMessage) -> BitswapResponse {
         .into_iter()
         .map(|data| ReceivedBitswapBlock { cid: None, data })
         .collect::<Vec<_>>();
-    blocks.extend(message.payload.into_iter().map(|payload| {
-        let cid = cid_from_bitswap_payload_prefix(&payload.prefix, &payload.data);
-        ReceivedBitswapBlock {
-            cid,
+    // A payload whose prefix this node cannot read (a hash it cannot compute, a malformed prefix) names
+    // no block it could have asked for: it is dropped, and holds nothing against the peer.
+    blocks.extend(message.payload.into_iter().filter_map(|payload| {
+        let cid = cid_from_bitswap_payload_prefix(&payload.prefix, &payload.data)?;
+        Some(ReceivedBitswapBlock {
+            cid: Some(cid),
             data: payload.data,
-        }
+        })
     }));
     let block_presences = message
         .block_presences
@@ -12010,57 +13606,110 @@ fn decode_bitswap_response(message: BitswapMessage) -> BitswapResponse {
     }
 }
 
+/// The block asked for out of an answer, if the answer holds it, and whether the answer was forged
+/// (see `collect_bitswap_results`).
+fn collect_bitswap_result_checked(
+    requested: &Cid,
+    blocks: Vec<ReceivedBitswapBlock>,
+) -> (Option<BitswapFetchResult>, bool) {
+    let mut results = collect_bitswap_results(&[*requested], blocks);
+    let forged = results.forged;
+    let result = results
+        .requested_blocks
+        .remove(requested)
+        .map(|requested_block| BitswapFetchResult {
+            requested_block,
+            source_peer: None,
+            source_transport: None,
+            source_addr: None,
+            delivery: "outgoing",
+        });
+    (result, forged)
+}
+
 fn collect_bitswap_result(
     requested: &Cid,
     blocks: Vec<ReceivedBitswapBlock>,
 ) -> Option<BitswapFetchResult> {
-    let mut results = collect_bitswap_results(&[*requested], blocks);
-    let requested_block = results.requested_blocks.remove(requested)?;
-    Some(BitswapFetchResult {
-        requested_block,
-        extra_blocks: results.extra_blocks,
-        source_peer: None,
-        source_transport: None,
-        source_addr: None,
-        delivery: "outgoing",
-    })
+    collect_bitswap_result_checked(requested, blocks).0
 }
 
+/// Sorts what a peer sent into the blocks that were asked for, and says whether the peer answered
+/// a want with bytes that are not the block (`forged`), which marks it for every request.
+///
+/// A block that answers no want of ours is dropped, never stored. It is held against the peer only when
+/// it claims to answer one and does not, and only when nothing else in the answer is a block that was
+/// asked for. What a block claims depends on how it came:
+/// - Bare (Bitswap 1.0): it names nothing, so it claims to be whichever want it is the answer to, and is
+///   judged by its bytes alone: a bare block that hashes to none of the wants is a forgery.
+/// - A payload (1.1 and 1.2): it names a prefix (version, codec, hash function and length), and its CID is
+///   worked out from its own bytes, so it cannot name a wanted CID. It claims a want by naming that want's
+///   kind: a payload of a wanted kind that hashes to no want answered a want with something else. A payload
+///   of another kind claims nothing: a peer may send a block nobody asked for, and nobody can tell it from a
+///   forger.
+/// - A block that is a wanted CID's and is over the size limit, or that names a wanted CID its bytes do not
+///   hash to, is a forgery whatever else came.
+/// A want under a hash this node cannot check is never judged: its answer cannot be told from a forgery.
 fn collect_bitswap_results(
     requested: &[Cid],
     blocks: Vec<ReceivedBitswapBlock>,
 ) -> BitswapFetchResults {
     let requested = requested.iter().copied().collect::<BTreeSet<_>>();
+    let judges_bare = requested.iter().all(can_verify_hash);
     let mut requested_blocks = HashMap::new();
-    let mut extra_blocks = Vec::new();
+    let mut forged = false;
+    let mut unmatched_bare = false;
+    let mut unmatched_of_a_wanted_kind = false;
 
     for block in blocks {
         match block.cid {
             Some(block_cid) if requested.contains(&block_cid) => {
-                if verify_block(&block_cid, &block.data).is_ok() {
-                    requested_blocks.insert(block_cid, block.data);
+                match verify_block(&block_cid, &block.data) {
+                    Ok(()) => {
+                        requested_blocks.insert(block_cid, block.data);
+                    }
+                    Err(CoreError::UnsupportedHash(_)) => {}
+                    // Oversize, or bytes that do not hash to the CID the block names.
+                    Err(_) => forged = true,
                 }
             }
             Some(block_cid) => {
-                if verify_block(&block_cid, &block.data).is_ok() {
-                    extra_blocks.push((block_cid, block.data));
+                if requested
+                    .iter()
+                    .any(|wanted| is_the_same_kind_of_cid(wanted, &block_cid))
+                {
+                    unmatched_of_a_wanted_kind = true;
                 }
             }
             None => {
-                for requested in &requested {
-                    if verify_block(requested, &block.data).is_ok() {
-                        requested_blocks.insert(*requested, block.data);
-                        break;
+                let matching = requested
+                    .iter()
+                    .find(|requested| verify_block(requested, &block.data).is_ok())
+                    .copied();
+                match matching {
+                    Some(requested) => {
+                        requested_blocks.insert(requested, block.data);
                     }
+                    None => unmatched_bare |= judges_bare,
                 }
             }
         }
     }
 
     BitswapFetchResults {
+        forged: forged
+            || (requested_blocks.is_empty() && (unmatched_bare || unmatched_of_a_wanted_kind)),
         requested_blocks,
-        extra_blocks,
     }
+}
+
+/// Whether two CIDs are the same kind of block: the version, codec, hash function and hash length a
+/// Bitswap payload's prefix names.
+fn is_the_same_kind_of_cid(left: &Cid, right: &Cid) -> bool {
+    left.version() == right.version()
+        && left.codec() == right.codec()
+        && left.hash().code() == right.hash().code()
+        && left.hash().size() == right.hash().size()
 }
 
 fn cid_from_bitswap_payload_prefix(prefix: &[u8], data: &[u8]) -> Option<Cid> {
@@ -12111,17 +13760,19 @@ where
     Ok(len)
 }
 
-async fn read_announced<T>(io: &mut T, len: usize) -> io::Result<Vec<u8>>
+async fn read_announced<T>(io: &mut T, len: usize, room: &PeerRoom) -> io::Result<Vec<u8>>
 where
     T: AsyncRead + Unpin,
 {
     // Memory follows the bytes that arrive, not the length the peer claims.
     let mut bytes = Vec::new();
-    AsyncReadExt::take(io, len as u64)
-        .read_to_end(&mut bytes)
-        .await?;
-    if bytes.len() != len {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+    let mut announced = AsyncReadExt::take(io, len as u64);
+    while bytes.len() < len {
+        let mut part = AsyncReadExt::take(&mut announced, READ_HEARD_EVERY);
+        if part.read_to_end(&mut bytes).await? == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        room.heard();
     }
     Ok(bytes)
 }
@@ -12157,8 +13808,11 @@ fn invalid_data(error: impl std::fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, error.to_string())
 }
 
+/// The client for HTTP provider requests. It sets no time on a request but the one for opening a
+/// connection: how long a request may be silent and take in all is set per request
+/// (`within_silence_limits`).
 #[cfg(not(target_os = "wasi"))]
-fn timeout_http_client(connect_timeout: Duration) -> HttpClient {
+fn connect_timeout_http_client(connect_timeout: Duration) -> HttpClient {
     orivon_ipfs_namesys::extra_roots::reqwest_builder()
         .connect_timeout(connect_timeout)
         .redirect(reqwest::redirect::Policy::none())
@@ -12167,7 +13821,55 @@ fn timeout_http_client(connect_timeout: Duration) -> HttpClient {
 }
 
 #[cfg(target_os = "wasi")]
-fn timeout_http_client(_timeout: Duration) -> HttpClient {}
+fn connect_timeout_http_client(_connect_timeout: Duration) -> HttpClient {}
+
+/// Runs `request` under the two limits of a request to an HTTP provider, as
+/// `orivon_ipfs_namesys::wasi_http` applies them: it fails as timed out when `progress` has not
+/// moved for `max_silence` (counted from `progress` being made until its first movement), and as too
+/// slow when it takes `ceiling` in all, however much it moves.
+#[cfg(not(target_os = "wasi"))]
+async fn within_silence_limits<T>(
+    request: impl Future<Output = Result<T>>,
+    progress: &ProgressMark,
+    max_silence: Duration,
+    ceiling: Duration,
+) -> Result<T> {
+    let limited = async {
+        tokio::select! {
+            biased;
+            result = request => result,
+            _ = progress.silence(max_silence) => Err(silent()),
+        }
+    };
+    match timeout(ceiling, limited).await {
+        Ok(result) => result,
+        Err(_) => Err(too_slow()),
+    }
+}
+
+/// Completes when a request to an HTTP provider is late: `progress` has not moved for `late_after`
+/// and no response head has come (`first_headers`, which the request claims at its own), or for
+/// `stalled_after` since. A request is late when it is silent, never because its block is large or
+/// the line slow: `progress` moves when the request goes out, at the response head and with each
+/// piece of the body.
+async fn late(
+    progress: &ProgressMark,
+    first_headers: &FirstHeaders,
+    late_after: Duration,
+    stalled_after: Duration,
+) {
+    let limit = || match *first_headers.borrow() {
+        None => late_after,
+        Some(_) => stalled_after,
+    };
+    loop {
+        progress.silence(limit()).await;
+        // The head may have come while this waited.
+        if progress.still_for() >= limit() {
+            return;
+        }
+    }
+}
 
 #[derive(Clone, PartialEq, Message)]
 struct BitswapMessage {
@@ -12238,6 +13940,8 @@ struct BlockPresence {
 
 #[cfg(test)]
 mod bitswap_tests {
+    mod bulk;
+    mod first_visit;
     mod own_stream;
 
     use super::*;
@@ -12247,7 +13951,7 @@ mod bitswap_tests {
         T: AsyncRead + Unpin,
     {
         let len = read_length(io, max_size).await?;
-        read_announced(io, len).await
+        read_announced(io, len, &any_room()).await
     }
 
     fn any_room() -> PeerRoom {
@@ -12296,11 +14000,9 @@ mod bitswap_tests {
 
     #[test]
     fn detects_websocket_dns_multiaddr() {
-        assert!(websocket_multiaddr(
-            "/dns4/bitswap-v3.pinata.cloud/tcp/443/wss"
-        ));
-        assert!(websocket_multiaddr("/dns4/example.com/tcp/4001/tls/ws"));
-        assert!(!websocket_multiaddr("/dns4/example.com/tcp/4001"));
+        assert!(keeps_its_name("/dns4/bitswap-v3.pinata.cloud/tcp/443/wss"));
+        assert!(keeps_its_name("/dns4/example.com/tcp/4001/tls/ws"));
+        assert!(!keeps_its_name("/dns4/example.com/tcp/4001"));
     }
 
     #[test]
@@ -13540,6 +15242,7 @@ mod bitswap_tests {
             control,
             incoming,
             receiver,
+            MessageRoom::default(),
             SetAside::default(),
         ));
 
@@ -13611,7 +15314,7 @@ mod bitswap_tests {
     }
 
     #[test]
-    fn collects_requested_and_extra_bitswap_payload_blocks() {
+    fn collects_the_requested_payload_block_and_drops_the_extra() {
         let requested_data = b"requested block";
         let extra_data = b"extra linked block";
         let requested =
@@ -13634,11 +15337,10 @@ mod bitswap_tests {
         .unwrap();
 
         assert_eq!(result.requested_block, requested_data);
-        assert_eq!(result.extra_blocks, vec![(extra, extra_data.to_vec())]);
     }
 
     #[test]
-    fn collects_multiple_requested_bitswap_payload_blocks() {
+    fn collects_multiple_requested_payload_blocks_and_drops_the_rest() {
         let first_data = b"first requested block";
         let second_data = b"second requested block";
         let invalid_data = b"invalid requested block";
@@ -13673,7 +15375,6 @@ mod bitswap_tests {
         assert_eq!(result.requested_blocks.get(&first).unwrap(), first_data);
         assert_eq!(result.requested_blocks.get(&second).unwrap(), second_data);
         assert!(!result.requested_blocks.contains_key(&invalid));
-        assert_eq!(result.extra_blocks, vec![(extra, extra_data.to_vec())]);
     }
 
     #[test]
@@ -13922,7 +15623,6 @@ mod bitswap_tests {
 
         assert_eq!(result.requested_blocks.get(&first).unwrap(), first_data);
         assert_eq!(result.requested_blocks.get(&second).unwrap(), second_data);
-        assert_eq!(result.extra_blocks, Vec::<(Cid, Vec<u8>)>::new());
         assert_eq!(result.source_peer, Some(peer_id));
         assert_eq!(result.delivery, "outgoing");
         tokio::time::timeout(Duration::from_secs(5), peer_stream_task)
@@ -13963,7 +15663,6 @@ mod bitswap_tests {
 
         assert_eq!(result.requested_blocks.get(&first).unwrap(), first_data);
         assert_eq!(result.requested_blocks.get(&second).unwrap(), second_data);
-        assert_eq!(result.extra_blocks, Vec::<(Cid, Vec<u8>)>::new());
         assert_eq!(result.source_peer, Some(peer_id));
         assert_eq!(result.delivery, "incoming");
         tokio::time::timeout(Duration::from_secs(5), peer_stream_task)
@@ -13983,7 +15682,6 @@ mod bitswap_tests {
         sender
             .send(BitswapFetchBatchResult {
                 requested_blocks: HashMap::from([(first, first_data.to_vec())]),
-                extra_blocks: Vec::new(),
                 source_peer: None,
                 source_transport: None,
                 source_addr: None,
@@ -14002,7 +15700,6 @@ mod bitswap_tests {
         assert_eq!(result.requested_blocks.len(), 1);
         assert_eq!(result.requested_blocks.get(&first).unwrap(), first_data);
         assert!(!result.requested_blocks.contains_key(&second));
-        assert_eq!(result.extra_blocks, Vec::<(Cid, Vec<u8>)>::new());
         assert_eq!(result.delivery, "incoming");
         drop(sender);
     }
@@ -14127,9 +15824,9 @@ mod bitswap_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn bitswap_fetch_caches_verified_extra_blocks() {
+    async fn bitswap_fetch_drops_blocks_nobody_asked_for() {
         let requested_data = b"bitswap requested block with extra";
-        let extra_data = b"bitswap verified extra block";
+        let extra_data = b"bitswap block nobody asked for";
         let requested =
             orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, requested_data);
         let extra = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, extra_data);
@@ -14155,10 +15852,9 @@ mod bitswap_tests {
         assert_eq!(source, RetrievalSource::Bitswap);
         assert_eq!(block.data(), requested_data);
 
-        let (block, source) = retriever.fetch_block_with_source(&extra).await.unwrap();
-        assert_eq!(source, RetrievalSource::Cache);
-        assert_eq!(block.data(), extra_data);
-        assert_eq!(store.get(&extra).unwrap().unwrap().data(), extra_data);
+        // A peer may send what it likes: only what was asked for is kept.
+        assert!(store.get(&extra).unwrap().is_none());
+        assert_eq!(store.get(&requested).unwrap().unwrap().data(), requested_data);
 
         tokio::time::timeout(Duration::from_secs(5), stream_task)
             .await
@@ -14234,6 +15930,49 @@ mod bitswap_tests {
             "unexpected second error: {second:?}"
         );
         assert_eq!(requests.load(Ordering::Relaxed), 1);
+        routing_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_provider_lookup_is_not_remembered_as_a_lookup_that_found_nobody() {
+        let cid = orivon_ipfs_core::cid_from_data(
+            orivon_ipfs_core::CODEC_RAW,
+            b"failed provider lookup",
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/routing/v1", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicU64::new(0));
+        let counted = requests.clone();
+        let routing_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                counted.fetch_add(1, Ordering::Relaxed);
+                drop(stream);
+            }
+        });
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new(endpoint),
+            store,
+        );
+
+        let first = retriever
+            .fetch_block_uncached_with_source(&cid, None, Instant::now())
+            .await
+            .unwrap_err();
+        let asked_for_the_first = requests.load(Ordering::Relaxed);
+        let second = retriever
+            .fetch_block_uncached_with_source(&cid, None, Instant::now())
+            .await
+            .unwrap_err();
+
+        for err in [&first, &second] {
+            assert!(matches!(err, RetrievalError::LookupUnfinished(_)), "{err:?}");
+        }
+        assert_ne!(first.kind(), FetchFailureKind::NoProvider);
+        assert!(
+            requests.load(Ordering::Relaxed) > asked_for_the_first,
+            "the second fetch asked the service again instead of reading a remembered empty list"
+        );
         routing_task.abort();
     }
 
@@ -14649,7 +16388,13 @@ mod bitswap_tests {
             },
         );
         let result = retriever
-            .fetch_from_http_provider_with_wasi_client(cid, &base, &mut cancel_trace)
+            .fetch_from_http_provider_with_wasi_client(
+                cid,
+                &base,
+                &mut cancel_trace,
+                false,
+                &ProgressMark::new(),
+            )
             .await;
         cancel_trace.complete();
         result
@@ -14657,6 +16402,16 @@ mod bitswap_tests {
 
     fn offline_http_retriever(store: &SqliteBlockStore) -> HttpRetriever {
         HttpRetriever::new(ProviderRoutingClient::Offline, store.clone())
+    }
+
+    /// How long a single HTTP provider that has no score yet may be silent before a duplicate
+    /// request goes out, as the retriever says.
+    async fn unscored_self_hedge_after() -> Duration {
+        let retriever = offline_http_retriever(&SqliteBlockStore::in_memory(1024).unwrap());
+        let unscored = Url::parse("http://unscored.example:8080/").unwrap();
+        retriever
+            .single_http_provider_self_hedge_after_with(&unscored, None)
+            .await
     }
 
     #[tokio::test]
@@ -14763,7 +16518,7 @@ mod bitswap_tests {
             matches!(
                 err,
                 RetrievalError::HttpClient(
-                    orivon_ipfs_namesys::wasi_http::WasiHttpError::TooLarge(_)
+                    WasiHttpError::TooLarge(_)
                 )
             ),
             "{err}"
@@ -14965,12 +16720,11 @@ mod bitswap_tests {
     async fn a_slow_only_server_is_asked_once() {
         let expected = b"verified single HTTP self hedge block";
         let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, expected);
-        let self_hedge_after = single_http_provider_self_hedge_after();
         let requests = Arc::new(AtomicU64::new(0));
         let (addr, task) = spawn_sequenced_http_provider(
             expected.to_vec(),
             std::collections::VecDeque::from([
-                self_hedge_after + Duration::from_millis(300),
+                HTTP_PROVIDER_LATE_AFTER_UNSCORED / 3,
                 Duration::ZERO,
             ]),
             requests.clone(),
@@ -16814,10 +18568,9 @@ mod bitswap_tests {
             .await
             .unwrap();
 
-        let response =
-            limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE, Duration::from_secs(5))
-                .await
-                .unwrap();
+        let response = limited_response_bytes(response, DEFAULT_MAX_BLOCK_SIZE, None)
+            .await
+            .unwrap();
 
         assert_eq!(response.bytes, data);
         assert_eq!(response.stats.bytes_read, data.len());
@@ -16830,8 +18583,7 @@ mod bitswap_tests {
         let data = b"shared missing block";
         let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
         let requests = Arc::new(AtomicU64::new(0));
-        let provider_delay =
-            single_http_provider_self_hedge_after().saturating_sub(Duration::from_millis(50));
+        let provider_delay = unscored_self_hedge_after().await / 2;
         let (addr, server_task) =
             spawn_counting_http_provider(data.to_vec(), provider_delay, requests.clone()).await;
         let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
@@ -16910,8 +18662,7 @@ mod bitswap_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_fetch_for_one_partition_is_neither_shared_nor_seen_by_another() {
         let data = b"fetched for two partitions";
-        let delay =
-            single_http_provider_self_hedge_after().saturating_sub(Duration::from_millis(50));
+        let delay = unscored_self_hedge_after().await / 2;
         let (cid, requests, server_task, store, retriever) =
             primed_partition_retriever(data, delay).await;
         let barrier = Arc::new(tokio::sync::Barrier::new(6));
@@ -16961,8 +18712,7 @@ mod bitswap_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_request_that_keeps_nothing_always_goes_to_the_network() {
         let data = b"fetched and forgotten";
-        let delay =
-            single_http_provider_self_hedge_after().saturating_sub(Duration::from_millis(50));
+        let delay = unscored_self_hedge_after().await / 2;
         let (cid, requests, server_task, store, retriever) =
             primed_partition_retriever(data, delay).await;
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
@@ -17404,6 +19154,1280 @@ mod bitswap_tests {
             retriever.set_aside.standing(&second.to_string()),
             Standing::Open
         );
+    }
+
+    /// A pin waits for its blocks and asks again, so a session peer marked bad for a slow
+    /// answer is still the first one it asks: the mark would otherwise leave the only holder of
+    /// the content out of every later block of the same pin.
+    #[tokio::test]
+    async fn a_patient_request_still_asks_a_session_peer_marked_bad() {
+        let peer = parse_peer_id("12D3KooWNDpFqyse9kR7aZwgEzh4U1mL6Zz6jEuRNFXJxL5D2KPP").unwrap();
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        retriever.successful_bitswap_peers.lock().await.insert(
+            peer,
+            SuccessfulBitswapPeer {
+                seen_at: Instant::now(),
+                addrs: vec!["/ip4/127.0.0.1/tcp/4001".parse().unwrap()],
+                last_latency: Duration::from_millis(300),
+                success_count: 3,
+                top_level_path: None,
+            },
+        );
+        retriever
+            .set_aside
+            .rest(&peer.to_string(), Duration::from_secs(30));
+
+        assert!(retriever.recent_bitswap_peers_for_fetch().await.is_empty());
+        let patient = RetrievalRequestContext::gateway_request(None).patient();
+        let peers = with_retrieval_request_context(patient, async {
+            retriever.recent_bitswap_peers_for_fetch().await
+        })
+        .await;
+        assert_eq!(peers.iter().map(|peer| peer.id).collect::<Vec<_>>(), vec![peer]);
+    }
+
+    /// The same for an HTTP server that is resting: a page asks the other server alone, a pin both.
+    #[tokio::test]
+    async fn a_patient_request_still_asks_an_http_provider_that_rests() {
+        let data = b"a block only the resting server holds";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        let (addr, server_task) = spawn_static_http_provider(data.to_vec()).await;
+        let (other, other_task) = spawn_sequenced_status_http_provider(
+            Vec::new(),
+            std::collections::VecDeque::from([404; 8]),
+            Arc::new(AtomicU64::new(0)),
+        )
+        .await;
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            SqliteBlockStore::in_memory(1024 * 1024).unwrap(),
+        );
+        retriever.set_aside.rest(
+            &format!("http://{}:{}/", addr.ip(), addr.port()),
+            Duration::from_secs(60),
+        );
+        let providers = [addr, other].map(|addr| {
+            Provider::from_parts(
+                None,
+                vec![format!("/ip4/{}/tcp/{}/http", addr.ip(), addr.port())],
+            )
+            .unwrap()
+        });
+
+        let err = retriever
+            .fetch_from_providers_with_source(&cid, &providers, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, RetrievalError::NoHttpProviders), "{err:?}");
+
+        let (block, _) = retriever
+            .fetch_from_providers_with_source(&cid, &providers, Some(patient_context()))
+            .await
+            .unwrap();
+        assert_eq!(block.data(), data);
+        server_task.abort();
+        other_task.abort();
+    }
+
+    /// The time a server names to come back at holds for a patient request too, both when it meets it
+    /// and when it names it.
+    #[tokio::test]
+    async fn a_patient_request_keeps_to_a_servers_retry_after() {
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            SqliteBlockStore::in_memory(1024 * 1024).unwrap(),
+        );
+        let base = Url::parse("http://127.0.0.1:9/").unwrap();
+        let busy = RetrievalError::HttpRetryLater {
+            status: 429,
+            after: Duration::from_secs(30),
+        };
+        with_retrieval_request_context(patient_context(), async {
+            retriever.record_http_provider_failure(&base, Instant::now(), &busy);
+        })
+        .await;
+        assert!(retriever.passes_over(base.as_str(), true));
+
+        retriever.set_aside.rest("slow", Duration::from_secs(30));
+        assert!(retriever.passes_over("slow", false));
+        assert!(!retriever.passes_over("slow", true));
+    }
+
+    fn patient_context() -> RetrievalRequestContext {
+        RetrievalRequestContext::gateway_request(None).patient()
+    }
+
+    async fn register_session_peer(retriever: &HttpRetriever, peer: PeerId, addr: Multiaddr) {
+        retriever.successful_bitswap_peers.lock().await.insert(
+            peer,
+            SuccessfulBitswapPeer {
+                seen_at: Instant::now(),
+                addrs: vec![addr],
+                last_latency: Duration::from_millis(300),
+                success_count: 3,
+                top_level_path: None,
+            },
+        );
+    }
+
+    /// A routing service on loopback that lists one Bitswap peer as the provider of every CID.
+    async fn spawn_routing_naming_bitswap_peer(
+        peer: PeerId,
+        addr: &Multiaddr,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/routing/v1", listener.local_addr().unwrap());
+        let body = format!(
+            r#"{{"Providers":[{{"Schema":"peer","ID":"{peer}","Addrs":["{addr}"],"Protocols":["transport-bitswap"]}}]}}"#
+        );
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let body = body.clone();
+                tokio::spawn(async move {
+                    let mut request = vec![0u8; 4096];
+                    if stream.read(&mut request).await.is_err() {
+                        return;
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (url, task)
+    }
+
+    /// A Bitswap peer that holds `blocks` and answers every ask for a block only `busy_for` after the
+    /// first ask for it, as a peer that is busy at first does. Every stream is served on its own.
+    async fn spawn_slow_at_first_bitswap_peer(
+        blocks: Vec<(Cid, Vec<u8>)>,
+        busy_for: Duration,
+    ) -> (
+        PeerId,
+        Multiaddr,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let mut swarm = SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                (tls::Config::new, noise::Config::new),
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|_| libp2p_stream::Behaviour::new())
+            .unwrap()
+            .build();
+        let peer_id = *swarm.local_peer_id();
+        let mut control = swarm.behaviour().new_control();
+        let mut incoming = control
+            .accept(StreamProtocol::new("/ipfs/bitswap/1.2.0"))
+            .unwrap();
+        swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let addr = loop {
+            if let libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } =
+                swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
+        let swarm_task = tokio::spawn(async move {
+            loop {
+                let _ = swarm.select_next_some().await;
+            }
+        });
+        let blocks = Arc::new(blocks.into_iter().collect::<HashMap<_, _>>());
+        let first_asked = Arc::new(std::sync::Mutex::new(HashMap::<Cid, Instant>::new()));
+        let stream_task = tokio::spawn(async move {
+            while let Some((_peer, mut stream)) = incoming.next().await {
+                let blocks = blocks.clone();
+                let first_asked = first_asked.clone();
+                tokio::spawn(async move {
+                    let Ok(want_bytes) = read_length_prefixed(&mut stream, 4096).await else {
+                        return;
+                    };
+                    let Ok(want) = BitswapMessage::decode(want_bytes.as_slice()) else {
+                        return;
+                    };
+                    let Some(entry) = want
+                        .wantlist
+                        .and_then(|wantlist| wantlist.entries.into_iter().next())
+                    else {
+                        return;
+                    };
+                    let mut cid_bytes = entry.block.as_slice();
+                    let Ok(cid) = Cid::read_bytes(&mut cid_bytes) else {
+                        return;
+                    };
+                    let Some(data) = blocks.get(&cid).cloned().filter(|_| !entry.cancel) else {
+                        return;
+                    };
+                    let ready_at = *first_asked
+                        .lock()
+                        .unwrap()
+                        .entry(cid)
+                        .or_insert_with(Instant::now)
+                        + busy_for;
+                    tokio::time::sleep_until(ready_at.into()).await;
+                    let response = BitswapMessage {
+                        payload: vec![BlockPayload {
+                            prefix: bitswap_payload_prefix(&cid),
+                            data,
+                            tokens: Vec::new(),
+                        }],
+                        ..BitswapMessage::default()
+                    };
+                    if write_length_prefixed(&mut stream, &response.encode_to_vec())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    let _ = read_length_prefixed(&mut stream, 4096).await;
+                });
+            }
+        });
+        (peer_id, addr, swarm_task, stream_task)
+    }
+
+    /// A Bitswap peer that answers every ask with bytes that are not the block, sent bare as the
+    /// older protocols do, and counts the asks.
+    async fn spawn_forging_bitswap_peer() -> (
+        PeerId,
+        Multiaddr,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+        Arc<AtomicU64>,
+    ) {
+        let mut swarm = SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                (tls::Config::new, noise::Config::new),
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|_| libp2p_stream::Behaviour::new())
+            .unwrap()
+            .build();
+        let peer_id = *swarm.local_peer_id();
+        let mut control = swarm.behaviour().new_control();
+        let mut incoming = control
+            .accept(StreamProtocol::new("/ipfs/bitswap/1.2.0"))
+            .unwrap();
+        swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let addr = loop {
+            if let libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } =
+                swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
+        let swarm_task = tokio::spawn(async move {
+            loop {
+                let _ = swarm.select_next_some().await;
+            }
+        });
+        let asks = Arc::new(AtomicU64::new(0));
+        let counted = asks.clone();
+        let stream_task = tokio::spawn(async move {
+            while let Some((_peer, mut stream)) = incoming.next().await {
+                let counted = counted.clone();
+                tokio::spawn(async move {
+                    if read_length_prefixed(&mut stream, 4096).await.is_err() {
+                        return;
+                    }
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    let response = BitswapMessage {
+                        blocks: vec![b"bytes that are not the block".to_vec()],
+                        ..BitswapMessage::default()
+                    };
+                    if write_length_prefixed(&mut stream, &response.encode_to_vec())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    let _ = read_length_prefixed(&mut stream, 4096).await;
+                });
+            }
+        });
+        (peer_id, addr, swarm_task, stream_task, asks)
+    }
+
+    /// A leader dropped before its fetch ended (a pin that timed out, a client that went away) leaves
+    /// a fetch that goes on: the next request for the block joins it, and once it has ended, well or
+    /// not, nothing is in flight and a later request asks the network again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancelled_leaders_fetch_goes_on_and_leaves_nothing_in_flight() {
+        let data = b"a block whose first asker went away";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        let requests = Arc::new(AtomicU64::new(0));
+        let (addr, server_task) =
+            spawn_counting_http_provider(data.to_vec(), Duration::from_millis(400), requests.clone())
+                .await;
+        let failures = Arc::new(AtomicU64::new(0));
+        let (failing, failing_task) =
+            spawn_failing_after_http_provider(Duration::from_millis(100), failures.clone()).await;
+        let provided_by = |addr: SocketAddr| CachedProviderRecord {
+            id: None,
+            addrs: vec![format!("/ip4/{}/tcp/{}/http", addr.ip(), addr.port())],
+        };
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        let cancelled_once_asked = |count: Arc<AtomicU64>| {
+            let retriever = retriever.clone();
+            async move {
+                let leader =
+                    tokio::spawn(async move { retriever.fetch_block_with_source(&cid).await });
+                let started = Instant::now();
+                while count.load(Ordering::Relaxed) == 0 {
+                    assert!(started.elapsed() < Duration::from_secs(5), "never asked");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                leader.abort();
+                let _ = leader.await;
+            }
+        };
+
+        // A fetch that fails after its leader left is over, not remembered.
+        store
+            .put_provider_records(&cid, &[provided_by(failing)], Duration::from_secs(60))
+            .unwrap();
+        cancelled_once_asked(failures.clone()).await;
+        assert_eq!(retriever.lock_inflight().len(), 1, "the fetch goes on");
+        let started = Instant::now();
+        while !retriever.lock_inflight().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(40), "still in flight");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+
+        store
+            .put_provider_records(&cid, &[provided_by(addr)], Duration::from_secs(60))
+            .unwrap();
+        cancelled_once_asked(requests.clone()).await;
+        let (block, source) = retriever.fetch_block_with_source(&cid).await.unwrap();
+        assert_eq!(block.data(), data);
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(requests.load(Ordering::Relaxed), 1, "joined, not asked again");
+        // The entry goes as the fetch's task ends, a moment after its answer.
+        let started = Instant::now();
+        while !retriever.lock_inflight().is_empty() {
+            assert!(started.elapsed() < Duration::from_secs(5), "still in flight");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        server_task.abort();
+        failing_task.abort();
+    }
+
+    /// A joiner reads the class of the leader's failure, not only its words.
+    #[test]
+    fn a_failure_is_classed_by_what_asking_again_can_do() {
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, b"classed");
+        // What a later ask may mend.
+        assert_eq!(RetrievalError::NoHttpProviders.kind(), FetchFailureKind::NoProvider);
+        assert_eq!(RetrievalError::NoBitswapProviders.kind(), FetchFailureKind::NoProvider);
+        assert_eq!(RetrievalError::BitswapTimeout.kind(), FetchFailureKind::Timeout);
+        assert_eq!(
+            RetrievalError::Bitswap("a peer's read timed out".into()).kind(),
+            FetchFailureKind::Timeout
+        );
+        assert_eq!(
+            RetrievalError::Bitswap("connection reset".into()).kind(),
+            FetchFailureKind::Retryable
+        );
+        assert_eq!(RetrievalError::HttpStatus(503).kind(), FetchFailureKind::Retryable);
+        assert_eq!(
+            RetrievalError::Core(CoreError::HashMismatch { cid }).kind(),
+            FetchFailureKind::Retryable
+        );
+        assert_eq!(
+            RetrievalError::Core(CoreError::BlockTooLarge { actual: 2, max: 1 }).kind(),
+            FetchFailureKind::Retryable
+        );
+        // What this node's own failure is, and no ask mends.
+        assert_eq!(
+            RetrievalError::Store(orivon_ipfs_store::StoreError::PinBlockMissing(cid)).kind(),
+            FetchFailureKind::Final
+        );
+        assert_eq!(
+            RetrievalError::Url(url::ParseError::EmptyHost).kind(),
+            FetchFailureKind::Final
+        );
+        assert_eq!(
+            RetrievalError::LimiterClosed("closed".into()).kind(),
+            FetchFailureKind::Final
+        );
+        assert_eq!(
+            RetrievalError::Core(CoreError::UnsupportedHash(0x99)).kind(),
+            FetchFailureKind::Final
+        );
+        assert!(FetchFailureKind::Timeout.may_arrive_later());
+        assert!(!FetchFailureKind::Final.may_arrive_later());
+
+        // A request that joined the fetch reads the same class.
+        for kind in [
+            FetchFailureKind::NoProvider,
+            FetchFailureKind::Timeout,
+            FetchFailureKind::Retryable,
+            FetchFailureKind::Final,
+        ] {
+            let shared: Arc<SharedBlockFetchResult> = Arc::new(Err((kind, "the leader's words".into())));
+            let err = shared_block_fetch_result(shared).unwrap_err();
+            assert_eq!(err.kind(), kind);
+            assert!(err.to_string().contains("the leader's words"));
+        }
+    }
+
+    /// A pin waits and asks again, so a slow peer is not "bad": it leaves no mark for the page
+    /// reads of the same site to skip, while the same slowness from a request that cannot wait does.
+    #[tokio::test]
+    async fn a_patient_request_marks_no_peer_for_being_slow() {
+        let peer = parse_peer_id("12D3KooWNDpFqyse9kR7aZwgEzh4U1mL6Zz6jEuRNFXJxL5D2KPP").unwrap();
+        let cid = "bafkreiezrxpztxumjtm7g6ea7a4bhna2dkuxun4evxawb5b7lo5k4t3u5u"
+            .parse::<Cid>()
+            .unwrap();
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        let session_peer = BitswapPeer {
+            id: peer,
+            addrs: vec!["/ip4/127.0.0.1/tcp/4001".parse().unwrap()],
+            skip_want_have: true,
+            force_want_block: false,
+            force_want_have: false,
+        };
+        let timed_out = RetrievalError::BitswapPeerFailures {
+            message: "a stream read timed out".into(),
+            timeout_peers: vec![peer.to_string()],
+            connection_timeout_peers: Vec::new(),
+        };
+
+        with_retrieval_request_context(patient_context(), async {
+            retriever.mark_single_session_shortcut_timeout_peer(&cid, &[session_peer.clone()]);
+            retriever.mark_bitswap_timeout_peers(&cid, &timed_out, 1, Instant::now());
+        })
+        .await;
+        assert_eq!(
+            retriever.set_aside.standing(&peer.to_string()),
+            Standing::Open
+        );
+
+        retriever.mark_bitswap_timeout_peers(&cid, &timed_out, 1, Instant::now());
+        assert_ne!(
+            retriever.set_aside.standing(&peer.to_string()),
+            Standing::Open
+        );
+    }
+
+    /// The same for an HTTP provider that answered with a failure.
+    #[tokio::test]
+    async fn a_patient_request_marks_no_http_provider_for_failing() {
+        let data = b"a block a failing provider holds";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        let requests = Arc::new(AtomicU64::new(0));
+        let (addr, server_task) = spawn_sequenced_status_http_provider(
+            data.to_vec(),
+            std::collections::VecDeque::from([500; 8]),
+            requests.clone(),
+        )
+        .await;
+        let provider_url = format!("http://{}:{}/", addr.ip(), addr.port());
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        let provider = Provider::from_parts(
+            None,
+            vec![format!("/ip4/{}/tcp/{}/http", addr.ip(), addr.port())],
+        )
+        .unwrap();
+
+        let patient = patient_context();
+        let err = with_retrieval_request_context(
+            patient.clone(),
+            retriever.fetch_from_providers_with_source(&cid, &[provider.clone()], Some(patient)),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.kind().may_arrive_later(), "{err:?}");
+        assert!(requests.load(Ordering::Relaxed) >= 1);
+        assert_eq!(retriever.set_aside.standing(&provider_url), Standing::Open);
+
+        let _ = retriever
+            .fetch_from_providers_with_source(&cid, &[provider], None)
+            .await;
+        assert_ne!(retriever.set_aside.standing(&provider_url), Standing::Open);
+        server_task.abort();
+    }
+
+    /// A provider that sends bytes that are not the block is skipped by a patient request once it has
+    /// been caught: the pin asks it for one block, not for every block on every try.
+    #[tokio::test]
+    async fn a_forging_http_provider_is_asked_once_by_a_patient_request() {
+        let expected = b"the block a pin asks for";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, expected);
+        let requests = Arc::new(AtomicU64::new(0));
+        let (addr, server_task) =
+            spawn_counting_http_provider(b"forged bytes".to_vec(), Duration::ZERO, requests.clone())
+                .await;
+        let provider_url = format!("http://{}:{}/", addr.ip(), addr.port());
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        let provider = Provider::from_parts(
+            None,
+            vec![format!("/ip4/{}/tcp/{}/http", addr.ip(), addr.port())],
+        )
+        .unwrap();
+
+        let patient = patient_context();
+        let mut asked = Vec::new();
+        for _ in 0..3 {
+            let err = with_retrieval_request_context(
+                patient.clone(),
+                retriever.fetch_from_providers_with_source(
+                    &cid,
+                    &[provider.clone()],
+                    Some(patient.clone()),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(err, RetrievalError::NoHttpProviders), "{err:?}");
+            asked.push(requests.load(Ordering::Relaxed));
+        }
+
+        assert_eq!(retriever.set_aside.standing(&provider_url), Standing::Refused);
+        assert!(asked[0] >= 1, "asked while it was not yet known");
+        assert_eq!(
+            asked,
+            [asked[0]; 3],
+            "then skipped by every later try of the pin"
+        );
+        assert!(store.get(&cid).unwrap().is_none());
+        server_task.abort();
+    }
+
+    /// A Bitswap peer that answers a want with bytes that are not the block is marked as the HTTP
+    /// forger is, and a patient request does not ask it again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forging_bitswap_peer_is_asked_once_by_a_patient_request() {
+        let cid = orivon_ipfs_core::cid_from_data(
+            orivon_ipfs_core::CODEC_RAW,
+            b"the block the forging peer was asked for",
+        );
+        let (peer_id, addr, swarm_task, stream_task, asks) = spawn_forging_bitswap_peer().await;
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        let provider =
+            Provider::from_parts(Some(peer_id.to_string()), vec![addr.to_string()]).unwrap();
+
+        let patient = patient_context();
+        let first = with_retrieval_request_context(
+            patient.clone(),
+            retriever.fetch_from_providers_with_source(
+                &cid,
+                &[provider.clone()],
+                Some(patient.clone()),
+            ),
+        )
+        .await;
+        assert!(first.is_err());
+        assert_eq!(retriever.set_aside.standing(&peer_id.to_string()), Standing::Refused);
+        let asked = asks.load(Ordering::Relaxed);
+        assert!(asked >= 1);
+
+        for _ in 0..2 {
+            let again = with_retrieval_request_context(
+                patient.clone(),
+                retriever.fetch_from_providers_with_source(
+                    &cid,
+                    &[provider.clone()],
+                    Some(patient.clone()),
+                ),
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(again.kind(), FetchFailureKind::NoProvider, "{again:?}");
+        }
+        assert_eq!(asks.load(Ordering::Relaxed), asked, "never asked again");
+        swarm_task.abort();
+        stream_task.abort();
+    }
+
+    /// An empty provider list a lookup left a moment ago does not keep a patient request from a
+    /// holder that has announced itself since; a request that cannot wait takes the list at its word.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_patient_request_looks_again_past_an_empty_cached_provider_list() {
+        let data = b"a block whose holder announced itself after the first lookup";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        let (peer_id, addr, swarm_task, stream_task) =
+            spawn_local_bitswap_peer(cid, data.to_vec()).await;
+        let (routing_url, routing_task) = spawn_routing_naming_bitswap_peer(peer_id, &addr).await;
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        store
+            .put_provider_records(&cid, &[], Duration::from_secs(60))
+            .unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new(&routing_url),
+            store.clone(),
+        );
+
+        let err = retriever.fetch_block_with_source(&cid).await.unwrap_err();
+        assert_eq!(err.kind(), FetchFailureKind::NoProvider, "{err:?}");
+        assert!(store.get(&cid).unwrap().is_none());
+
+        let patient = patient_context();
+        let (block, source) = with_retrieval_request_context(
+            patient.clone(),
+            retriever.fetch_block_with_source_with_context(&cid, Some(patient)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(source, RetrievalSource::Bitswap);
+        assert_eq!(block.data(), data);
+        tokio::time::timeout(Duration::from_secs(5), stream_task)
+            .await
+            .unwrap()
+            .unwrap();
+        swarm_task.abort();
+        routing_task.abort();
+    }
+
+    /// Past an empty cached list, the peers that served the DAG's other blocks are asked first.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_patient_request_asks_session_peers_past_an_empty_cached_provider_list() {
+        let data = b"a block only a session peer holds";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        let (peer_id, addr, swarm_task, stream_task) =
+            spawn_local_bitswap_peer(cid, data.to_vec()).await;
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        store
+            .put_provider_records(&cid, &[], Duration::from_secs(60))
+            .unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        register_session_peer(&retriever, peer_id, addr).await;
+
+        let patient = patient_context();
+        let (block, source) = with_retrieval_request_context(
+            patient.clone(),
+            retriever.fetch_block_with_source_with_context(&cid, Some(patient)),
+        )
+        .await
+        .unwrap();
+        assert_eq!(source, RetrievalSource::Bitswap);
+        assert_eq!(block.data(), data);
+        tokio::time::timeout(Duration::from_secs(5), stream_task)
+            .await
+            .unwrap()
+            .unwrap();
+        swarm_task.abort();
+    }
+
+    /// The reported failure: a DAG of many blocks, the node's only peer a session peer that is busy at
+    /// first and answers each block later than the session shortcut waits. The shortcut times out
+    /// on block after block; the pin asks again and gets every block, and leaves the peer unmarked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn many_blocks_over_session_peers_that_a_shortcut_timeout_would_mark_come_whole() {
+        let blocks: Vec<(Cid, Vec<u8>)> = (0..12u8)
+            .map(|index| {
+                let data = format!("block {index} of a folder the pin host holds").into_bytes();
+                (
+                    orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, &data),
+                    data,
+                )
+            })
+            .collect();
+        let (peer_id, addr, swarm_task, stream_task) =
+            spawn_slow_at_first_bitswap_peer(
+                blocks.clone(),
+                BITSWAP_SESSION_SHORTCUT_TIMEOUT + Duration::from_millis(600),
+            )
+            .await;
+        let (routing_url, routing_task) = spawn_routing_naming_bitswap_peer(peer_id, &addr).await;
+        let store = SqliteBlockStore::in_memory(4 * 1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new(&routing_url),
+            store.clone(),
+        );
+        register_session_peer(&retriever, peer_id, addr.clone()).await;
+
+        let patient = patient_context();
+        let pin = futures::stream::iter(blocks.iter().map(|(cid, _)| *cid))
+            .map(|cid| {
+                let retriever = retriever.clone();
+                let patient = patient.clone();
+                async move {
+                    loop {
+                        let asked = with_retrieval_request_context(
+                            patient.clone(),
+                            retriever
+                                .fetch_block_with_source_with_context(&cid, Some(patient.clone())),
+                        )
+                        .await;
+                        match asked {
+                            Ok(_) => return,
+                            Err(err) if err.kind().may_arrive_later() => {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            Err(err) => panic!("{cid}: {err:?}"),
+                        }
+                    }
+                }
+            })
+            .buffer_unordered(8)
+            .collect::<Vec<_>>();
+        let pin_started = Instant::now();
+        tokio::time::timeout(Duration::from_secs(90), pin)
+            .await
+            .expect("the folder came whole within the time of a pin");
+        assert!(
+            pin_started.elapsed() > BITSWAP_SESSION_SHORTCUT_TIMEOUT,
+            "the peer was busy for longer than the session shortcut waits"
+        );
+
+        for (cid, data) in &blocks {
+            assert_eq!(store.get(cid).unwrap().unwrap().data(), data.as_slice());
+        }
+        assert_eq!(
+            retriever.set_aside.standing(&peer_id.to_string()),
+            Standing::Open,
+            "a pin leaves its peer unmarked for the page reads of the same site"
+        );
+        swarm_task.abort();
+        stream_task.abort();
+        routing_task.abort();
+    }
+
+    /// A CID whose hash this node cannot check (blake3, or sha2-512 for `wide`).
+    fn cid_of_unreadable_hash(seed: u8, wide: bool) -> Cid {
+        let multihash = if wide {
+            Multihash::<64>::wrap(0x13, &[seed; 64]).unwrap()
+        } else {
+            Multihash::<64>::wrap(0x1e, &[seed; 32]).unwrap()
+        };
+        Cid::new_v1(orivon_ipfs_core::CODEC_RAW, multihash)
+    }
+
+    fn payload_message(prefix_of: &Cid, data: &[u8]) -> BitswapMessage {
+        BitswapMessage {
+            payload: vec![BlockPayload {
+                prefix: bitswap_payload_prefix(prefix_of),
+                data: data.to_vec(),
+                tokens: Vec::new(),
+            }],
+            ..BitswapMessage::default()
+        }
+    }
+
+    /// A Bitswap peer that answers every ask with `response(the CID asked for)` and counts the asks.
+    async fn spawn_replying_bitswap_peer(
+        response: impl Fn(Cid) -> BitswapMessage + Send + Sync + 'static,
+    ) -> (
+        PeerId,
+        Multiaddr,
+        tokio::task::JoinHandle<()>,
+        tokio::task::JoinHandle<()>,
+        Arc<AtomicU64>,
+    ) {
+        let mut swarm = SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                (tls::Config::new, noise::Config::new),
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|_| libp2p_stream::Behaviour::new())
+            .unwrap()
+            .build();
+        let peer_id = *swarm.local_peer_id();
+        let mut control = swarm.behaviour().new_control();
+        let mut incoming = control
+            .accept(StreamProtocol::new("/ipfs/bitswap/1.2.0"))
+            .unwrap();
+        swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let addr = loop {
+            if let libp2p::swarm::SwarmEvent::NewListenAddr { address, .. } =
+                swarm.select_next_some().await
+            {
+                break address;
+            }
+        };
+        let swarm_task = tokio::spawn(async move {
+            loop {
+                let _ = swarm.select_next_some().await;
+            }
+        });
+        let asks = Arc::new(AtomicU64::new(0));
+        let counted = asks.clone();
+        let response = Arc::new(response);
+        let stream_task = tokio::spawn(async move {
+            while let Some((_peer, mut stream)) = incoming.next().await {
+                let counted = counted.clone();
+                let response = response.clone();
+                tokio::spawn(async move {
+                    let Ok(want_bytes) = read_length_prefixed(&mut stream, 4096).await else {
+                        return;
+                    };
+                    let want = BitswapMessage::decode(want_bytes.as_slice()).unwrap();
+                    let entry = want.wantlist.unwrap().entries.remove(0);
+                    let asked = Cid::read_bytes(&mut io::Cursor::new(entry.block)).unwrap();
+                    counted.fetch_add(1, Ordering::Relaxed);
+                    if write_length_prefixed(&mut stream, &response(asked).encode_to_vec())
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    let _ = stream.flush().await;
+                    let _ = read_length_prefixed(&mut stream, 4096).await;
+                });
+            }
+        });
+        (peer_id, addr, swarm_task, stream_task, asks)
+    }
+
+    /// A provider that takes `delay` to answer every ask with a 500.
+    async fn spawn_failing_after_http_provider(
+        delay: Duration,
+        requests: Arc<AtomicU64>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let requests = requests.clone();
+                tokio::spawn(async move {
+                    let mut request = vec![0u8; 4096];
+                    if stream.read(&mut request).await.is_err() {
+                        return;
+                    }
+                    requests.fetch_add(1, Ordering::Relaxed);
+                    tokio::time::sleep(delay).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    /// An honest peer's answer for a hash the node cannot check (bare, as the old protocols send it, or
+    /// a payload whose prefix names that hash) is no forgery: nobody can tell, so nobody is marked.
+    #[test]
+    fn an_honest_answer_for_a_hash_the_node_cannot_check_is_no_forgery() {
+        for wide in [false, true] {
+            let wanted = cid_of_unreadable_hash(7, wide);
+            let honest = b"bytes an honest holder sends for it";
+            let bare = BitswapMessage {
+                blocks: vec![honest.to_vec()],
+                ..BitswapMessage::default()
+            };
+            let prefixed = payload_message(&wanted, honest);
+            for message in [bare, prefixed] {
+                let response = decode_bitswap_response(message);
+                let results = collect_bitswap_results(&[wanted], response.blocks);
+                assert!(!results.forged, "wide hash: {wide}");
+                assert!(results.requested_blocks.is_empty());
+            }
+        }
+    }
+
+    /// Nothing is asked for a CID the node cannot check: no lookup, no peer, no mark.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cid_whose_hash_the_node_cannot_check_is_refused_before_anything_is_asked() {
+        let requests = Arc::new(AtomicU64::new(0));
+        let (endpoint, routing_task) =
+            spawn_counting_delegated_response(r#"{"Providers":[]}"#.to_string(), requests.clone())
+                .await;
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new(endpoint),
+            store.clone(),
+        );
+        for wide in [false, true] {
+            let cid = cid_of_unreadable_hash(3, wide);
+            let err = retriever.fetch_block_with_source(&cid).await.unwrap_err();
+            assert!(
+                matches!(err, RetrievalError::Core(CoreError::UnsupportedHash(_))),
+                "{err:?}"
+            );
+            assert_eq!(err.kind(), FetchFailureKind::Final);
+        }
+        assert_eq!(requests.load(Ordering::Relaxed), 0, "no provider lookup");
+        routing_task.abort();
+    }
+
+    /// A peer that holds such a block and sends it as an honest peer does is not asked, and is not
+    /// marked for the answer the node could not read.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_honest_peer_holding_a_block_the_node_cannot_check_is_never_marked() {
+        let cid = cid_of_unreadable_hash(9, false);
+        let (peer_id, addr, swarm_task, stream_task, asks) =
+            spawn_replying_bitswap_peer(|want| payload_message(&want, b"the honest bytes")).await;
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        let provider =
+            Provider::from_parts(Some(peer_id.to_string()), vec![addr.to_string()]).unwrap();
+
+        let patient = patient_context();
+        let err = with_retrieval_request_context(
+            patient.clone(),
+            retriever.fetch_from_providers_with_source(&cid, &[provider], Some(patient)),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(err, RetrievalError::Core(CoreError::UnsupportedHash(_))),
+            "{err:?}"
+        );
+        assert_eq!(asks.load(Ordering::Relaxed), 0, "nobody was asked");
+        assert_eq!(retriever.set_aside.standing(&peer_id.to_string()), Standing::Open);
+        swarm_task.abort();
+        stream_task.abort();
+    }
+
+    /// A Bitswap 1.1/1.2 payload names its block's kind (version, codec, hash, length) and the CID is
+    /// worked out from its bytes, so a forger cannot name a wanted CID. What it can do is answer a want
+    /// with a block of the wanted kind that is not the wanted block: that is the claim, and it is judged
+    /// when nothing else in the answer is a block that was asked for.
+    #[test]
+    fn a_payload_of_the_wanted_kind_that_is_not_the_wanted_block_is_a_forgery_only_when_alone() {
+        let wanted_data = b"the block that was asked for";
+        let wanted = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, wanted_data);
+        let junk = b"junk of the same kind".to_vec();
+        let junk_cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, &junk);
+        let other_kind = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_DAG_PB, &junk);
+
+        // Alone: the peer answered a want with something else of the same kind.
+        let alone = collect_bitswap_results(
+            &[wanted],
+            vec![ReceivedBitswapBlock {
+                cid: Some(junk_cid),
+                data: junk.clone(),
+            }],
+        );
+        assert!(alone.forged);
+        assert!(alone.requested_blocks.is_empty());
+
+        // Beside the wanted block it is an extra, dropped and not held against the peer.
+        let beside = collect_bitswap_results(
+            &[wanted],
+            vec![
+                ReceivedBitswapBlock {
+                    cid: Some(junk_cid),
+                    data: junk.clone(),
+                },
+                ReceivedBitswapBlock {
+                    cid: Some(wanted),
+                    data: wanted_data.to_vec(),
+                },
+            ],
+        );
+        assert!(!beside.forged);
+        assert_eq!(beside.requested_blocks.get(&wanted).unwrap(), wanted_data);
+
+        // A block of another kind claims nothing that was asked for.
+        let other = collect_bitswap_results(
+            &[wanted],
+            vec![ReceivedBitswapBlock {
+                cid: Some(other_kind),
+                data: junk,
+            }],
+        );
+        assert!(!other.forged);
+        assert!(other.requested_blocks.is_empty());
+    }
+
+    /// A forger that answers with 1.2 payloads of the wanted kind is marked and not asked again by a
+    /// patient request, as the one that sends bare bytes is; its junk is not stored.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_forger_that_sends_payloads_of_the_wanted_kind_is_asked_once_by_a_patient_request() {
+        let cid = orivon_ipfs_core::cid_from_data(
+            orivon_ipfs_core::CODEC_RAW,
+            b"the block the payload forger was asked for",
+        );
+        let junk = b"junk that would fill the cache".to_vec();
+        let junk_cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, &junk);
+        let (peer_id, addr, swarm_task, stream_task, asks) = spawn_replying_bitswap_peer({
+            let junk = junk.clone();
+            move |want| payload_message(&want, &junk)
+        })
+        .await;
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        let provider =
+            Provider::from_parts(Some(peer_id.to_string()), vec![addr.to_string()]).unwrap();
+
+        let patient = patient_context();
+        let first = with_retrieval_request_context(
+            patient.clone(),
+            retriever.fetch_from_providers_with_source(
+                &cid,
+                &[provider.clone()],
+                Some(patient.clone()),
+            ),
+        )
+        .await;
+        assert!(first.is_err());
+        assert_eq!(retriever.set_aside.standing(&peer_id.to_string()), Standing::Refused);
+        assert!(store.get(&junk_cid).unwrap().is_none(), "the junk is not kept");
+        let asked = asks.load(Ordering::Relaxed);
+        assert!(asked >= 1);
+
+        let again = with_retrieval_request_context(
+            patient.clone(),
+            retriever.fetch_from_providers_with_source(&cid, &[provider], Some(patient)),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(again.kind(), FetchFailureKind::NoProvider, "{again:?}");
+        assert_eq!(asks.load(Ordering::Relaxed), asked, "never asked again");
+        swarm_task.abort();
+        stream_task.abort();
+    }
+
+    /// Bytes of another kind than the one asked for are dropped and the peer that sent them is not
+    /// marked: the node cannot tell a forger from a peer that sent a block it did not ask for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_block_of_another_kind_than_asked_for_is_dropped_and_its_sender_not_marked() {
+        let cid = orivon_ipfs_core::cid_from_data(
+            orivon_ipfs_core::CODEC_RAW,
+            b"the block that was asked for",
+        );
+        let unasked = b"a block nobody asked for".to_vec();
+        let unasked_cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_DAG_PB, &unasked);
+        let (peer_id, addr, swarm_task, stream_task, _asks) = spawn_replying_bitswap_peer({
+            let unasked = unasked.clone();
+            move |_want| payload_message(&unasked_cid, &unasked)
+        })
+        .await;
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+        let provider =
+            Provider::from_parts(Some(peer_id.to_string()), vec![addr.to_string()]).unwrap();
+
+        let patient = patient_context();
+        let result = with_retrieval_request_context(
+            patient.clone(),
+            retriever.fetch_from_providers_with_source(&cid, &[provider], Some(patient)),
+        )
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(retriever.set_aside.standing(&peer_id.to_string()), Standing::Open);
+        assert!(store.get(&unasked_cid).unwrap().is_none());
+        swarm_task.abort();
+        stream_task.abort();
+    }
+
+    /// A store that cannot write (a full disk) is this node's failure, the same for every provider: the
+    /// fetch ends with it at once, in whichever race it ran, and no provider is marked for it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_store_that_fails_ends_a_fetch_with_its_own_error_and_marks_no_provider() {
+        let data = b"a block no store can keep";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        for provider_count in [1, 2] {
+            let mut addrs = Vec::new();
+            let mut tasks = Vec::new();
+            for _ in 0..provider_count {
+                let (addr, task) = spawn_static_http_provider(data.to_vec()).await;
+                addrs.push(addr);
+                tasks.push(task);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("blocks.db");
+            let store = SqliteBlockStore::open(&db, 1024 * 1024).unwrap();
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute_batch(
+                    "CREATE TRIGGER refuse BEFORE INSERT ON blocks BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+                )
+                .unwrap();
+            let retriever = HttpRetriever::new(
+                orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+                store.clone(),
+            );
+            let providers = addrs
+                .iter()
+                .map(|addr| {
+                    Provider::from_parts(
+                        None,
+                        vec![format!("/ip4/{}/tcp/{}/http", addr.ip(), addr.port())],
+                    )
+                    .unwrap()
+                })
+                .collect::<Vec<_>>();
+
+            let err = retriever
+                .fetch_from_providers_with_source(&cid, &providers, None)
+                .await
+                .unwrap_err();
+
+            assert!(
+                matches!(err, RetrievalError::Store(_)),
+                "{provider_count} providers: {err:?}"
+            );
+            assert_eq!(err.kind(), FetchFailureKind::Final);
+            for addr in &addrs {
+                let url = format!("http://{}:{}/", addr.ip(), addr.port());
+                assert_eq!(retriever.set_aside.standing(&url), Standing::Open, "{url}");
+            }
+            for task in tasks {
+                task.abort();
+            }
+        }
+    }
+
+    /// A retry after a failure keeps the class of its own failure when asking again cannot mend it.
+    #[test]
+    fn a_retry_that_failed_for_good_keeps_its_own_failure() {
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, b"retried");
+        let initial = RetrievalError::BitswapTimeout;
+
+        let store = RetrievalError::Store(orivon_ipfs_store::StoreError::PinBlockMissing(cid));
+        let kept = failure_after_retry(&initial, store, "same-provider retry after timeout");
+        assert!(matches!(kept, RetrievalError::Store(_)), "{kept:?}");
+        assert_eq!(kept.kind(), FetchFailureKind::Final);
+
+        let task = RetrievalError::StoreTask("the store task panicked".into());
+        assert_eq!(
+            failure_after_retry(&initial, task, "same-provider retry").kind(),
+            FetchFailureKind::Final
+        );
+
+        // Any other failure keeps both in its words, and may be asked for again.
+        let wrapped = failure_after_retry(
+            &initial,
+            RetrievalError::NoBitswapProviders,
+            "refreshed provider retrieval",
+        );
+        assert!(wrapped.kind().may_arrive_later());
+        let said = wrapped.to_string();
+        assert!(said.contains("initial provider retrieval failed"), "{said}");
+        assert!(said.contains("refreshed provider retrieval failed"), "{said}");
+    }
+
+    /// A page read that joins a pin's shared fetch, and stays when the pin is cancelled, has it run as
+    /// the pin asked for it: a patient fetch marks no provider for failing, whoever polls it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_page_read_that_joins_a_pins_fetch_sets_no_marks() {
+        let data = b"a block that a pin and a page read both ask for";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        let requests = Arc::new(AtomicU64::new(0));
+        let (addr, server_task) =
+            spawn_failing_after_http_provider(Duration::from_millis(400), requests.clone()).await;
+        let provider_url = format!("http://{}:{}/", addr.ip(), addr.port());
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        store
+            .put_provider_records(
+                &cid,
+                &[CachedProviderRecord {
+                    id: None,
+                    addrs: vec![format!("/ip4/{}/tcp/{}/http", addr.ip(), addr.port())],
+                }],
+                Duration::from_secs(60),
+            )
+            .unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store.clone(),
+        );
+
+        let patient = patient_context();
+        let pin = {
+            let retriever = retriever.clone();
+            let patient = patient.clone();
+            tokio::spawn(async move {
+                with_retrieval_request_context(
+                    patient.clone(),
+                    retriever.fetch_block_with_source_with_context(&cid, Some(patient)),
+                )
+                .await
+            })
+        };
+        let started = Instant::now();
+        while requests.load(Ordering::Relaxed) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(5), "the provider was never asked");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let page = {
+            let retriever = retriever.clone();
+            tokio::spawn(async move { retriever.fetch_block_with_source(&cid).await })
+        };
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        pin.abort();
+        let _ = pin.await;
+
+        let started = Instant::now();
+        while requests.load(Ordering::Relaxed) < 4 {
+            assert!(
+                started.elapsed() < BLOCK_FETCH_COALESCE_HEDGE_AFTER - Duration::from_secs(1),
+                "the pin's fetch did not go on"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            retriever.set_aside.standing(&provider_url),
+            Standing::Open,
+            "the fetch was the pin's: it is patient, and a patient fetch marks nobody"
+        );
+
+        // The page then asks on its own, and the same failure is marked.
+        let err = page.await.unwrap().unwrap_err();
+        assert!(err.kind().may_arrive_later(), "{err:?}");
+        assert_ne!(retriever.set_aside.standing(&provider_url), Standing::Open);
+        server_task.abort();
     }
 
     #[test]
@@ -20631,7 +23655,7 @@ mod bitswap_tests {
                 .map_err(|err| format!("{err:?}"))
         };
 
-        let err = timeout_http_client(wait)
+        let err = connect_timeout_http_client(wait)
             .get(&url)
             .send()
             .await
@@ -20650,9 +23674,2477 @@ mod bitswap_tests {
         let file = std::env::temp_dir().join(format!("retrieval-roots-{}.pem", std::process::id()));
         std::fs::write(&file, &server.ca_pem).unwrap();
         orivon_ipfs_namesys::extra_roots::install_from(&file);
-        let response = timeout_http_client(wait).get(&url).send().await.unwrap();
+        let response = connect_timeout_http_client(wait).get(&url).send().await.unwrap();
         assert_eq!(response.text().await.unwrap(), "ok");
         dial().await.unwrap();
         std::fs::remove_file(&file).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod site_session_tests {
+    use super::*;
+    use std::net::SocketAddr;
+    use tokio::io::{AsyncReadExt as TokioAsyncReadExt, AsyncWriteExt as TokioAsyncWriteExt};
+
+    fn keyed(key: &str) -> BlockPartition {
+        BlockPartition::keyed(key).unwrap()
+    }
+
+    fn session_key(key: &str) -> Arc<str> {
+        Arc::from(key)
+    }
+
+    fn provider_url(name: &str) -> Url {
+        Url::parse(&format!("http://{name}.example:8080/")).unwrap()
+    }
+
+    #[test]
+    fn a_session_ranks_providers_by_blocks_served_then_by_the_last_to_serve() {
+        let mut sessions = SiteSessions::default();
+        let key = session_key("site-a");
+        let now = Instant::now();
+        let (one, two, three) = (
+            provider_url("one"),
+            provider_url("two"),
+            provider_url("three"),
+        );
+        sessions.record_served(&key, &one, now);
+        sessions.record_served(&key, &two, now);
+        sessions.record_served(&key, &two, now);
+        sessions.record_served(&key, &three, now);
+
+        assert_eq!(
+            sessions.ranked_providers(&key, now),
+            vec![two.clone(), three.clone(), one.clone()]
+        );
+        sessions.record_served(&key, &one, now);
+        assert_eq!(
+            sessions.ranked_providers(&key, now),
+            vec![one, two, three],
+            "equal counts: the one that served last goes first"
+        );
+    }
+
+    #[test]
+    fn a_session_remembers_four_providers_and_drops_the_one_that_served_least() {
+        let mut sessions = SiteSessions::default();
+        let key = session_key("site-a");
+        let now = Instant::now();
+        for name in ["one", "two", "three", "four"] {
+            let base = provider_url(name);
+            sessions.record_served(&key, &base, now);
+            sessions.record_served(&key, &base, now);
+        }
+        sessions.record_served(&key, &provider_url("one"), now);
+        sessions.record_served(&key, &provider_url("five"), now);
+
+        let ranked = sessions.ranked_providers(&key, now);
+        assert_eq!(ranked.len(), MAX_SITE_SESSION_PROVIDERS);
+        assert!(ranked.contains(&provider_url("one")));
+        assert!(ranked.contains(&provider_url("five")));
+        assert!(
+            !ranked.contains(&provider_url("two")),
+            "the provider that served least, longest ago, makes room"
+        );
+    }
+
+    #[test]
+    fn sessions_past_the_limit_drop_the_one_unused_the_longest() {
+        let mut sessions = SiteSessions::default();
+        let base = provider_url("one");
+        let start = Instant::now();
+        for index in 0..MAX_SITE_SESSIONS {
+            let at = start + Duration::from_secs(index as u64);
+            sessions.record_served(&session_key(&format!("site-{index}")), &base, at);
+        }
+        let touched = start + Duration::from_secs(MAX_SITE_SESSIONS as u64);
+        assert!(!sessions
+            .ranked_providers(&session_key("site-0"), touched)
+            .is_empty());
+
+        sessions.record_served(
+            &session_key("one-more"),
+            &base,
+            touched + Duration::from_secs(1),
+        );
+
+        assert_eq!(sessions.by_partition.len(), MAX_SITE_SESSIONS);
+        let after = touched + Duration::from_secs(2);
+        assert!(
+            sessions
+                .ranked_providers(&session_key("site-1"), after)
+                .is_empty(),
+            "site-1 was the one unused the longest"
+        );
+        assert!(!sessions
+            .ranked_providers(&session_key("site-0"), after)
+            .is_empty());
+        assert!(!sessions
+            .ranked_providers(&session_key("one-more"), after)
+            .is_empty());
+    }
+
+    #[test]
+    fn a_session_unused_for_ten_minutes_is_forgotten() {
+        let mut sessions = SiteSessions::default();
+        let key = session_key("site-a");
+        let base = provider_url("one");
+        let start = Instant::now();
+        sessions.record_served(&key, &base, start);
+
+        let almost = start + SITE_SESSION_IDLE_TTL;
+        assert_eq!(sessions.ranked_providers(&key, almost), vec![base.clone()]);
+        let used_again_then_idle = almost + SITE_SESSION_IDLE_TTL + Duration::from_secs(1);
+        assert!(sessions
+            .ranked_providers(&key, used_again_then_idle)
+            .is_empty());
+    }
+
+    #[test]
+    fn the_third_miss_in_a_row_takes_a_provider_out_and_a_block_ends_the_run() {
+        let mut sessions = SiteSessions::default();
+        let key = session_key("site-a");
+        let (one, two) = (provider_url("one"), provider_url("two"));
+        let now = Instant::now();
+        sessions.record_served(&key, &one, now);
+        sessions.record_served(&key, &one, now);
+        sessions.record_served(&key, &two, now);
+
+        sessions.record_miss(&key, &one);
+        sessions.record_miss(&key, &one);
+        sessions.record_served(&key, &one, now);
+        sessions.record_miss(&key, &one);
+        sessions.record_miss(&key, &one);
+        assert!(
+            sessions.ranked_providers(&key, now).contains(&one),
+            "a block in between ended the run of misses"
+        );
+        sessions.record_miss(&key, &one);
+
+        assert_eq!(sessions.ranked_providers(&key, now), vec![two.clone()]);
+        sessions.remove_provider(&key, &two);
+        assert!(
+            sessions.by_partition.is_empty(),
+            "a session ends with its last provider"
+        );
+    }
+
+    #[test]
+    fn an_http_provider_is_late_after_four_times_its_usual_time_within_bounds() {
+        let late = |millis: Option<u64>| {
+            http_provider_late_after_for_usual_elapsed(millis.map(Duration::from_millis))
+        };
+        assert_eq!(late(None), Duration::from_millis(1500));
+        assert_eq!(late(Some(100)), Duration::from_secs(1));
+        assert_eq!(late(Some(500)), Duration::from_secs(2));
+        assert_eq!(late(Some(3000)), Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn the_late_time_of_a_provider_follows_its_score() {
+        let store = SqliteBlockStore::in_memory(1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            store,
+        );
+        let scored = Url::parse("http://scored.example:8080/").unwrap();
+        let unscored = Url::parse("http://unscored.example:8080/").unwrap();
+        retriever
+            .record_http_provider_success(&scored, Duration::from_millis(600))
+            .await;
+
+        assert_eq!(
+            retriever.http_provider_late_after(&scored).await,
+            Duration::from_millis(2400)
+        );
+        assert_eq!(
+            retriever.http_provider_late_after(&unscored).await,
+            HTTP_PROVIDER_LATE_AFTER_UNSCORED
+        );
+    }
+
+    /// What a test provider answers for a block it was asked for; a block it has no answer for is
+    /// a 404.
+    #[derive(Clone)]
+    enum Answer {
+        Block(Vec<u8>),
+        OtherBytes(Vec<u8>),
+        Silence,
+        /// The block, after this long.
+        After(Duration, Vec<u8>),
+        /// The block, after this long for the first request for it and at once for the others.
+        AfterForTheFirstRequest(Duration, Vec<u8>),
+        /// The head at once, then the block in this many parts with this long before each.
+        InPieces(Vec<u8>, usize, Duration),
+        /// The head at once, then half of the block in this many parts with this long before
+        /// each, then nothing.
+        PiecesThenSilence(Vec<u8>, usize, Duration),
+        /// `PiecesThenSilence` for the first request for the block, the block at once for the others.
+        PiecesThenSilenceForTheFirstRequest(Vec<u8>, usize, Duration),
+        /// `InPieces` for the first request for the block, the block at once for the others.
+        InPiecesForTheFirstRequest(Vec<u8>, usize, Duration),
+        /// The block, once the test adds a permit to the gate for this request: an order, not a
+        /// time, decides when it comes.
+        AfterRelease(Arc<tokio::sync::Semaphore>, Vec<u8>),
+        /// The head, then eight bytes every this long for as long as the client stays.
+        Trickle(Duration),
+        /// Nothing for this long, then as `InPieces`.
+        AfterInPieces(Duration, Vec<u8>, usize, Duration),
+        /// This status and no body.
+        Status(u16),
+    }
+
+    /// Says nothing more until the client goes away.
+    async fn until_the_client_leaves(stream: &mut tokio::net::TcpStream) {
+        let mut rest = [0u8; 64];
+        while matches!(stream.read(&mut rest).await, Ok(read) if read > 0) {}
+    }
+
+    /// How many requests a provider has open now, and the most it ever had open together.
+    #[derive(Default)]
+    struct OpenRequests {
+        now: AtomicU64,
+        most: AtomicU64,
+    }
+
+    /// A request counted as open for as long as it is held.
+    struct OpenRequest(Arc<OpenRequests>);
+
+    impl OpenRequest {
+        fn new(open: &Arc<OpenRequests>) -> Self {
+            let now = open.now.fetch_add(1, Ordering::SeqCst) + 1;
+            open.most.fetch_max(now, Ordering::SeqCst);
+            Self(open.clone())
+        }
+    }
+
+    impl Drop for OpenRequest {
+        fn drop(&mut self) {
+            self.0.now.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// An HTTP provider that answers `/ipfs/<cid>?format=raw` from a table, and counts the requests.
+    struct BlockProvider {
+        base: Url,
+        requests: Arc<AtomicU64>,
+        /// When each request arrived, in order.
+        arrivals: Arc<std::sync::Mutex<Vec<Instant>>>,
+        open: Arc<OpenRequests>,
+        answers: Arc<std::sync::Mutex<HashMap<String, Answer>>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl BlockProvider {
+        async fn spawn() -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr: SocketAddr = listener.local_addr().unwrap();
+            let requests = Arc::new(AtomicU64::new(0));
+            let arrivals = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+            let open = Arc::new(OpenRequests::default());
+            let answers = Arc::new(std::sync::Mutex::new(HashMap::<String, Answer>::new()));
+            let task = tokio::spawn({
+                let requests = requests.clone();
+                let arrivals = arrivals.clone();
+                let open = open.clone();
+                let answers = answers.clone();
+                async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        let requests = requests.clone();
+                        let arrivals = arrivals.clone();
+                        let open = open.clone();
+                        let answers = answers.clone();
+                        tokio::spawn(async move {
+                            // A piece the test sends is on the wire at once, not held for the
+                            // acknowledgement of the one before it.
+                            let _ = stream.set_nodelay(true);
+                            let mut buffer = vec![0u8; 4096];
+                            let Ok(read) = stream.read(&mut buffer).await else {
+                                return;
+                            };
+                            arrivals.lock().unwrap().push(Instant::now());
+                            requests.fetch_add(1, Ordering::Relaxed);
+                            let _open = OpenRequest::new(&open);
+                            let request = String::from_utf8_lossy(&buffer[..read]).to_string();
+                            let cid = request
+                                .split("/ipfs/")
+                                .nth(1)
+                                .and_then(|rest| rest.split(['?', ' ']).next())
+                                .unwrap_or_default()
+                                .to_string();
+                            let answer = {
+                                let mut answers = answers.lock().unwrap();
+                                let answer = answers.get(&cid).cloned();
+                                if let Some(
+                                    Answer::AfterForTheFirstRequest(_, data)
+                                    | Answer::PiecesThenSilenceForTheFirstRequest(data, _, _)
+                                    | Answer::InPiecesForTheFirstRequest(data, _, _),
+                                ) = &answer
+                                {
+                                    answers.insert(cid.clone(), Answer::Block(data.clone()));
+                                }
+                                answer
+                            };
+                            let head = |length: usize| {
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-length: {length}\r\nconnection: close\r\n\r\n"
+                                )
+                            };
+                            if let Some(Answer::AfterInPieces(delay, ..)) = &answer {
+                                tokio::time::sleep(*delay).await;
+                            }
+                            match &answer {
+                                Some(Answer::Status(status)) => {
+                                    let head =
+                                        format!("HTTP/1.1 {status} S\r\ncontent-length: 0\r\n\r\n");
+                                    let _ = stream.write_all(head.as_bytes()).await;
+                                    return;
+                                }
+                                Some(
+                                    Answer::InPieces(data, parts, pause)
+                                    | Answer::AfterInPieces(_, data, parts, pause)
+                                    | Answer::InPiecesForTheFirstRequest(data, parts, pause),
+                                ) => {
+                                    let _ = stream.write_all(head(data.len()).as_bytes()).await;
+                                    for part in data.chunks(data.len().div_ceil(*parts)) {
+                                        tokio::time::sleep(*pause).await;
+                                        if stream.write_all(part).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    return;
+                                }
+                                Some(
+                                    Answer::PiecesThenSilence(data, parts, pause)
+                                    | Answer::PiecesThenSilenceForTheFirstRequest(data, parts, pause),
+                                ) => {
+                                    let _ = stream.write_all(head(data.len()).as_bytes()).await;
+                                    let part_len = data.len() / (2 * parts);
+                                    for part in data.chunks(part_len).take(*parts) {
+                                        tokio::time::sleep(*pause).await;
+                                        if stream.write_all(part).await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                    until_the_client_leaves(&mut stream).await;
+                                    return;
+                                }
+                                Some(Answer::Trickle(pause)) => {
+                                    let _ = stream.write_all(head(1 << 20).as_bytes()).await;
+                                    loop {
+                                        tokio::time::sleep(*pause).await;
+                                        if stream.write_all(b"12345678").await.is_err() {
+                                            return;
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                            let body = match answer {
+                                Some(Answer::Block(data)) | Some(Answer::OtherBytes(data)) => {
+                                    Some(data)
+                                }
+                                Some(Answer::After(delay, data))
+                                | Some(Answer::AfterForTheFirstRequest(delay, data)) => {
+                                    tokio::time::sleep(delay).await;
+                                    Some(data)
+                                }
+                                Some(Answer::AfterRelease(gate, data)) => {
+                                    match gate.acquire().await {
+                                        Ok(permit) => permit.forget(),
+                                        Err(_) => return,
+                                    }
+                                    Some(data)
+                                }
+                                Some(Answer::Silence) => {
+                                    until_the_client_leaves(&mut stream).await;
+                                    return;
+                                }
+                                Some(
+                                    Answer::InPieces(..)
+                                    | Answer::AfterInPieces(..)
+                                    | Answer::Status(_)
+                                    | Answer::InPiecesForTheFirstRequest(..)
+                                    | Answer::PiecesThenSilence(..)
+                                    | Answer::PiecesThenSilenceForTheFirstRequest(..)
+                                    | Answer::Trickle(_),
+                                ) => unreachable!("answered above"),
+                                None => None,
+                            };
+                            let response = match body {
+                                Some(data) => format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                                    data.len()
+                                )
+                                .into_bytes()
+                                .into_iter()
+                                .chain(data)
+                                .collect::<Vec<_>>(),
+                                None => b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                                    .to_vec(),
+                            };
+                            let _ = stream.write_all(&response).await;
+                        });
+                    }
+                }
+            });
+            Self {
+                base: Url::parse(&format!("http://{addr}/")).unwrap(),
+                requests,
+                arrivals,
+                open,
+                answers,
+                task,
+            }
+        }
+
+        fn answer(&self, cid: &Cid, answer: Answer) {
+            self.answers.lock().unwrap().insert(cid.to_string(), answer);
+        }
+
+        /// Serves `data` as its own block.
+        fn serve(&self, data: &[u8]) -> Cid {
+            let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+            self.answer(&cid, Answer::Block(data.to_vec()));
+            cid
+        }
+
+        fn requests(&self) -> u64 {
+            self.requests.load(Ordering::Relaxed)
+        }
+
+        /// When each request arrived, in order.
+        fn arrivals(&self) -> Vec<Instant> {
+            self.arrivals.lock().unwrap().clone()
+        }
+
+        /// The most requests this provider had open at the same moment.
+        fn most_open_requests(&self) -> u64 {
+            self.open.most.load(Ordering::SeqCst)
+        }
+
+        fn address(&self) -> String {
+            format!(
+                "/ip4/127.0.0.1/tcp/{}/http",
+                self.base.port_or_known_default().unwrap()
+            )
+        }
+    }
+
+    impl Drop for BlockProvider {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    /// A delegated routing endpoint that lists the providers it is told to, for every block, and
+    /// counts the lookups.
+    struct Routing {
+        endpoint: String,
+        requests: Arc<AtomicU64>,
+        body: Arc<std::sync::Mutex<String>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Routing {
+        async fn spawn(listing: &[&BlockProvider]) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(AtomicU64::new(0));
+            let body = Arc::new(std::sync::Mutex::new(Self::listing_body(listing)));
+            let task = tokio::spawn({
+                let requests = requests.clone();
+                let body = body.clone();
+                async move {
+                    loop {
+                        let Ok((mut stream, _)) = listener.accept().await else {
+                            break;
+                        };
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        let body = body.lock().unwrap().clone();
+                        tokio::spawn(async move {
+                            let mut request = vec![0u8; 4096];
+                            if stream.read(&mut request).await.is_err() {
+                                return;
+                            }
+                            let response = format!(
+                                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                                body.len(),
+                                body
+                            );
+                            let _ = stream.write_all(response.as_bytes()).await;
+                        });
+                    }
+                }
+            });
+            Self {
+                endpoint: format!("http://{addr}/routing/v1"),
+                requests,
+                body,
+                task,
+            }
+        }
+
+        fn listing_body(listing: &[&BlockProvider]) -> String {
+            let providers = listing
+                .iter()
+                .enumerate()
+                .map(|(index, provider)| {
+                    format!(
+                        r#"{{"ID":"http-{index}","Addrs":["{}"]}}"#,
+                        provider.address()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"Providers":[{providers}]}}"#)
+        }
+
+        /// From now on the lookup lists these providers.
+        fn list(&self, listing: &[&BlockProvider]) {
+            *self.body.lock().unwrap() = Self::listing_body(listing);
+        }
+
+        fn lookups(&self) -> u64 {
+            self.requests.load(Ordering::Relaxed)
+        }
+    }
+
+    impl Drop for Routing {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+
+    fn retriever_for(routing: &Routing) -> (HttpRetriever, SqliteBlockStore) {
+        let store = SqliteBlockStore::in_memory(16 * 1024 * 1024).unwrap();
+        let retriever = HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new(routing.endpoint.clone()),
+            store.clone(),
+        );
+        (retriever, store)
+    }
+
+    fn block_bytes(label: &str, index: usize) -> Vec<u8> {
+        format!("{label} block number {index}").into_bytes()
+    }
+
+    async fn fetch(
+        retriever: &HttpRetriever,
+        partition: &BlockPartition,
+        cid: &Cid,
+    ) -> (Vec<u8>, RetrievalSource) {
+        let (block, source) = tokio::time::timeout(
+            Duration::from_secs(30),
+            retriever
+                .scoped(partition.clone())
+                .fetch_block_with_source(cid),
+        )
+        .await
+        .expect("the fetch did not end")
+        .expect("the fetch failed");
+        (block.data().to_vec(), source)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sixteen_fetches_to_one_provider_are_in_flight_together_and_a_seventeenth_waits() {
+        let provider = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&provider]).await;
+        let (mut retriever, _store) = retriever_for(&routing);
+        // No request is late, so the only second request a block can cause is the one asked for.
+        retriever.http_provider_late_after_override = Some(Duration::from_secs(30));
+        let site = keyed("site-a");
+        // Each block is held until the test lets it go, so that the count of requests open
+        // together is decided by order and not by how long the lookups of the first take.
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        let blocks = (0..17)
+            .map(|index| block_bytes("wide", index))
+            .collect::<Vec<_>>();
+        let cids = blocks
+            .iter()
+            .map(|data| {
+                let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+                provider.answer(&cid, Answer::AfterRelease(gate.clone(), data.clone()));
+                cid
+            })
+            .collect::<Vec<_>>();
+
+        let fetches =
+            futures::future::join_all(cids.iter().map(|cid| fetch(&retriever, &site, cid)));
+        tokio::pin!(fetches);
+        let all_places_held = async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while provider.requests() < 16 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("sixteen requests never arrived");
+            // A seventeenth request would have arrived by now if the limiter let it.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert_eq!(provider.requests(), 16, "the 17th waits for a place");
+            assert_eq!(provider.most_open_requests(), 16);
+            gate.add_permits(17);
+        };
+        let (fetched, ()) = futures::future::join(&mut fetches, all_places_held).await;
+
+        for ((data, source), expected) in fetched.iter().zip(&blocks) {
+            assert_eq!(data, expected);
+            assert_eq!(*source, RetrievalSource::HttpProvider);
+        }
+        assert_eq!(provider.requests(), 17);
+        assert_eq!(
+            provider.most_open_requests(),
+            16,
+            "sixteen requests were open together, and the 17th waited for one of them"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_sites_next_block_is_asked_of_its_provider_with_no_lookup() {
+        let provider = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&provider]).await;
+        let (retriever, _store) = retriever_for(&routing);
+        let site = keyed("site-a");
+        let blocks = (0..4)
+            .map(|index| block_bytes("one site", index))
+            .collect::<Vec<_>>();
+        let cids = blocks
+            .iter()
+            .map(|data| provider.serve(data))
+            .collect::<Vec<_>>();
+
+        for (index, (cid, data)) in cids.iter().zip(&blocks).enumerate() {
+            let (fetched, source) = fetch(&retriever, &site, cid).await;
+            assert_eq!(&fetched, data);
+            assert_eq!(source, RetrievalSource::HttpProvider);
+            assert_eq!(
+                routing.lookups(),
+                1,
+                "block {index}: only the first block of the site is looked up"
+            );
+        }
+        assert_eq!(provider.requests(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn no_session_crosses_to_another_site() {
+        let first = BlockProvider::spawn().await;
+        let second = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&first]).await;
+        let (retriever, _store) = retriever_for(&routing);
+        let one = first.serve(b"a block of the first site");
+        let other = {
+            let data = b"a block both providers hold";
+            first.serve(data);
+            second.serve(data)
+        };
+
+        fetch(&retriever, &keyed("site-a"), &one).await;
+        assert_eq!((routing.lookups(), first.requests()), (1, 1));
+
+        routing.list(&[&second]);
+        let (_, source) = fetch(&retriever, &keyed("site-b"), &other).await;
+
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(
+            routing.lookups(),
+            2,
+            "the first block of another site is looked up"
+        );
+        assert_eq!(
+            first.requests(),
+            1,
+            "a provider of one site is not asked for another's block"
+        );
+        assert_eq!(second.requests(), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shared_and_discarding_partitions_look_up_every_block() {
+        let provider = BlockProvider::spawn().await;
+        for partition in [BlockPartition::Shared, BlockPartition::Discard] {
+            let routing = Routing::spawn(&[&provider]).await;
+            let (retriever, _store) = retriever_for(&routing);
+            for index in 0..3 {
+                let cid = provider.serve(&block_bytes(&format!("{partition:?}"), index));
+                let (_, source) = fetch(&retriever, &partition, &cid).await;
+                assert_eq!(source, RetrievalSource::HttpProvider);
+            }
+            assert_eq!(
+                routing.lookups(),
+                3,
+                "{partition:?}: a lookup for every block"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_provider_that_lacks_a_block_is_not_marked_and_leaves_after_three_misses() {
+        let session_provider = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&session_provider]).await;
+        let (retriever, _store) = retriever_for(&routing);
+        let site = keyed("site-a");
+        for index in 0..8 {
+            let cid = session_provider.serve(&block_bytes("held", index));
+            fetch(&retriever, &site, &cid).await;
+        }
+        routing.list(&[&other]);
+        let lookups_before = routing.lookups();
+        let asks = |provider: &BlockProvider| provider.requests();
+
+        // Two blocks it lacks: each reaches the other provider through the lookup.
+        for index in 0..2 {
+            let cid = other.serve(&block_bytes("lacked", index));
+            let before = asks(&session_provider);
+            let (data, source) = fetch(&retriever, &site, &cid).await;
+            assert_eq!(data, block_bytes("lacked", index));
+            assert_eq!(source, RetrievalSource::HttpProvider);
+            assert_eq!(asks(&session_provider), before + 1, "it was asked first");
+        }
+        assert_eq!(routing.lookups(), lookups_before + 2);
+        assert_eq!(
+            retriever.set_aside.standing(session_provider.base.as_str()),
+            Standing::Open
+        );
+
+        // A block it has: it still serves it, with no lookup, and its run of misses ends.
+        let held = session_provider.serve(&block_bytes("held later", 0));
+        let (_, source) = fetch(&retriever, &site, &held).await;
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(routing.lookups(), lookups_before + 2);
+
+        // Three misses in a row, and it is asked no more.
+        for index in 2..5 {
+            let cid = other.serve(&block_bytes("lacked", index));
+            let before = asks(&session_provider);
+            fetch(&retriever, &site, &cid).await;
+            assert_eq!(asks(&session_provider), before + 1);
+        }
+        let lookups_after_misses = routing.lookups();
+        let before = asks(&session_provider);
+        let cid = other.serve(&block_bytes("lacked", 5));
+        let (_, source) = fetch(&retriever, &site, &cid).await;
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(asks(&session_provider), before, "it left the session");
+        assert_eq!(
+            routing.lookups(),
+            lookups_after_misses,
+            "the provider that served the misses is the session's now"
+        );
+        assert_eq!(
+            retriever.set_aside.standing(session_provider.base.as_str()),
+            Standing::Open
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_provider_marked_bad_is_not_asked() {
+        let session_provider = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&session_provider]).await;
+        let (retriever, _store) = retriever_for(&routing);
+        let site = keyed("site-a");
+        let first = session_provider.serve(b"first block of a site");
+        fetch(&retriever, &site, &first).await;
+        retriever.set_aside.refuse(session_provider.base.as_str());
+        routing.list(&[&other]);
+        let next = other.serve(b"second block of a site");
+
+        let (_, source) = fetch(&retriever, &site, &next).await;
+
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(session_provider.requests(), 1);
+        assert_eq!(routing.lookups(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_provider_that_never_answers_is_raced_by_the_lookup_after_its_late_time() {
+        let silent = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&silent]).await;
+        let (mut retriever, _store) = retriever_for(&routing);
+        retriever.http_provider_late_after_override = Some(Duration::from_millis(200));
+        let site = keyed("site-a");
+        let first = silent.serve(b"first block of a site");
+        fetch(&retriever, &site, &first).await;
+        routing.list(&[&other]);
+        let stuck = other.serve(b"a block its session provider never sends");
+        silent.answer(&stuck, Answer::Silence);
+
+        let started = Instant::now();
+        let (data, source) = fetch(&retriever, &site, &stuck).await;
+
+        assert_eq!(data, b"a block its session provider never sends");
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert!(
+            started.elapsed() >= Duration::from_millis(200),
+            "the lookup waited for the session provider's late time"
+        );
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(silent.requests(), 2, "the session provider was asked first");
+        assert_eq!(routing.lookups(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_session_request_gives_up_its_place_in_the_limiter_to_the_lookup() {
+        let silent = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&silent]).await;
+        let (mut retriever, _store) = retriever_for(&routing);
+        retriever.http_provider_late_after_override = Some(Duration::from_millis(200));
+        retriever.http_provider_fetch_limiter = Arc::new(tokio::sync::Semaphore::new(1));
+        retriever.http_provider_fetch_limit = 1;
+        let site = keyed("site-a");
+        let first = silent.serve(b"first block of a site");
+        fetch(&retriever, &site, &first).await;
+        routing.list(&[&other]);
+        let stuck = other.serve(b"a block its session provider never sends");
+        silent.answer(&stuck, Answer::Silence);
+
+        let started = Instant::now();
+        let (_, source) = fetch(&retriever, &site, &stuck).await;
+
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the lookup's own fetch had to wait for the silent request to time out"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_provider_the_lookup_keeps_beating_leaves_the_session() {
+        let silent = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&silent]).await;
+        let (mut retriever, _store) = retriever_for(&routing);
+        retriever.http_provider_late_after_override = Some(Duration::from_millis(100));
+        let site = keyed("site-a");
+        for index in 0..6 {
+            let cid = silent.serve(&block_bytes("held", index));
+            fetch(&retriever, &site, &cid).await;
+        }
+        routing.list(&[&other]);
+        for index in 0..3 {
+            let cid = other.serve(&block_bytes("stuck", index));
+            silent.answer(&cid, Answer::Silence);
+            fetch(&retriever, &site, &cid).await;
+        }
+        let asked = silent.requests();
+        let lookups = routing.lookups();
+
+        let next = other.serve(&block_bytes("stuck", 3));
+        fetch(&retriever, &site, &next).await;
+
+        assert_eq!(silent.requests(), asked, "it is no longer asked first");
+        assert_eq!(
+            routing.lookups(),
+            lookups,
+            "the provider that answered is the session's now"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_provider_that_sends_other_bytes_is_marked_and_the_block_comes_from_another()
+    {
+        let forger = BlockProvider::spawn().await;
+        let honest = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&forger]).await;
+        let (retriever, _store) = retriever_for(&routing);
+        let site = keyed("site-a");
+        let first = forger.serve(b"first block of a site");
+        fetch(&retriever, &site, &first).await;
+        routing.list(&[&honest]);
+        let wanted = honest.serve(b"the block the forger answers wrongly");
+        forger.answer(
+            &wanted,
+            Answer::OtherBytes(b"not that block at all".to_vec()),
+        );
+
+        let (data, source) = fetch(&retriever, &site, &wanted).await;
+
+        assert_eq!(data, b"the block the forger answers wrongly");
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(
+            retriever.set_aside.standing(forger.base.as_str()),
+            Standing::Refused
+        );
+        let asked = forger.requests();
+        let next = honest.serve(b"the block after it");
+        fetch(&retriever, &site, &next).await;
+        assert_eq!(forger.requests(), asked, "it left the session");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn after_the_first_block_each_block_is_asked_of_one_provider_not_two() {
+        let first = BlockProvider::spawn().await;
+        let second = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&first, &second]).await;
+        let (retriever, _store) = retriever_for(&routing);
+        let site = keyed("site-a");
+        let blocks = (0..5)
+            .map(|index| block_bytes("two holders", index))
+            .collect::<Vec<_>>();
+        let cids = blocks
+            .iter()
+            .map(|data| {
+                second.serve(data);
+                first.serve(data)
+            })
+            .collect::<Vec<_>>();
+
+        fetch(&retriever, &site, &cids[0]).await;
+        // The provider that lost the first block's race may still be counted.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let asked = first.requests() + second.requests();
+        for cid in &cids[1..] {
+            fetch(&retriever, &site, cid).await;
+        }
+
+        assert_eq!(first.requests() + second.requests(), asked + 4);
+        assert_eq!(routing.lookups(), 1);
+    }
+
+    // -- A duplicate request is sent when the first is late for its provider, on a new connection --
+
+    fn retriever_with_no_routing() -> HttpRetriever {
+        HttpRetriever::new(
+            orivon_ipfs_routing::DelegatedRoutingClient::new("http://127.0.0.1:9/routing/v1"),
+            SqliteBlockStore::in_memory(16 * 1024 * 1024).unwrap(),
+        )
+    }
+
+    fn single_provider(provider: &BlockProvider) -> Provider {
+        Provider::from_parts(None, vec![provider.address()]).unwrap()
+    }
+
+    fn new_connection_requests(retriever: &HttpRetriever) -> Vec<Url> {
+        retriever.new_connection_requests.lock().unwrap().clone()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_provider_that_answers_every_block_in_its_usual_time_is_sent_one_request_each() {
+        let provider = BlockProvider::spawn().await;
+        let retriever = retriever_with_no_routing();
+
+        for index in 0..40 {
+            let data = block_bytes("usual time", index);
+            let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, &data);
+            provider.answer(
+                &cid,
+                Answer::After(Duration::from_millis(300), data.clone()),
+            );
+            let (block, source) = retriever
+                .fetch_from_providers_with_source(&cid, &[single_provider(&provider)], None)
+                .await
+                .unwrap();
+            assert_eq!(source, RetrievalSource::HttpProvider);
+            assert_eq!(block.data(), data);
+        }
+
+        assert_eq!(provider.requests(), 40, "no block was asked for twice");
+        assert!(new_connection_requests(&retriever).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_held_past_the_providers_late_time_is_repeated_on_a_new_connection() {
+        let provider = BlockProvider::spawn().await;
+        let retriever = retriever_with_no_routing();
+        retriever
+            .record_http_provider_success(&provider.base, Duration::from_millis(100))
+            .await;
+        let data = b"a block its provider holds for six seconds the first time";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        provider.answer(
+            &cid,
+            Answer::AfterForTheFirstRequest(Duration::from_secs(6), data.to_vec()),
+        );
+
+        let started = Instant::now();
+        let (block, source) = retriever
+            .fetch_from_providers_with_source(&cid, &[single_provider(&provider)], None)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(block.data(), data);
+        assert!(
+            elapsed >= HTTP_PROVIDER_LATE_AFTER_MIN && elapsed < HTTP_PROVIDER_LATE_AFTER_MIN * 3,
+            "the duplicate went out at the floor of the late time, not at once and not when the first request ended, at six seconds: {elapsed:?}"
+        );
+        assert_eq!(provider.requests(), 2);
+        assert_eq!(
+            new_connection_requests(&retriever),
+            vec![provider.base.clone()],
+            "the duplicate, and only it, asked for a connection of its own"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_duplicate_of_a_late_session_request_goes_on_a_new_connection() {
+        let provider = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&provider]).await;
+        let (mut retriever, _store) = retriever_for(&routing);
+        retriever.http_provider_late_after_override = Some(Duration::from_millis(200));
+        let site = keyed("site-a");
+        let first = provider.serve(b"first block of a site");
+        fetch(&retriever, &site, &first).await;
+        assert!(new_connection_requests(&retriever).is_empty());
+        let data = b"a block its session provider holds the first time it is asked";
+        let held = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        provider.answer(
+            &held,
+            Answer::AfterForTheFirstRequest(Duration::from_secs(30), data.to_vec()),
+        );
+
+        let started = Instant::now();
+        let (fetched, source) = fetch(&retriever, &site, &held).await;
+
+        assert_eq!(fetched, data);
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(
+            provider.requests(),
+            3,
+            "the first block, then the session's request and the lookup's"
+        );
+        assert_eq!(routing.lookups(), 2);
+        assert_eq!(
+            new_connection_requests(&retriever),
+            vec![provider.base.clone()],
+            "the lookup's request to the late provider, and no other, asked for a connection of its own"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_environment_sets_the_self_hedge_delay_exactly_and_the_late_time_is_the_default() {
+        let retriever = retriever_with_no_routing();
+        let scored = Url::parse("http://scored.example:8080/").unwrap();
+        retriever
+            .record_http_provider_success(&scored, Duration::from_millis(600))
+            .await;
+        let after = |value: Option<&'static str>| {
+            let retriever = retriever.clone();
+            let scored = scored.clone();
+            async move {
+                retriever
+                    .single_http_provider_self_hedge_after_with(
+                        &scored,
+                        value.map(std::ffi::OsStr::new),
+                    )
+                    .await
+            }
+        };
+
+        assert_eq!(after(Some("250")).await, Duration::from_millis(250));
+        assert_eq!(after(Some("0")).await, Duration::ZERO);
+        assert_eq!(after(Some("9000")).await, Duration::from_secs(9));
+        assert_eq!(after(None).await, Duration::from_millis(2400));
+        assert_eq!(
+            after(Some("soon")).await,
+            Duration::from_millis(2400),
+            "a value that is not a number of milliseconds sets nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_no_score_gets_a_second_and_a_half_before_a_duplicate() {
+        let retriever = retriever_with_no_routing();
+        let unscored = Url::parse("http://unscored.example:8080/").unwrap();
+
+        assert_eq!(
+            retriever
+                .single_http_provider_self_hedge_after_with(&unscored, None)
+                .await,
+            Duration::from_millis(1500)
+        );
+    }
+
+    #[test]
+    fn only_a_duplicate_to_the_provider_found_late_goes_on_a_new_connection() {
+        let late = Url::parse("https://late.example/").unwrap();
+        let other = Url::parse("https://other.example/").unwrap();
+        let late_elsewhere = Url::parse("https://late.example:8443/").unwrap();
+
+        assert!(!http_request_goes_on_new_connection(&late, 0));
+        assert!(http_request_goes_on_new_connection(&late, 1));
+        assert!(http_request_goes_on_new_connection(&other, 2));
+        LATE_HTTP_PROVIDER.sync_scope(late.clone(), || {
+            assert!(http_request_goes_on_new_connection(&late, 0));
+            assert!(!http_request_goes_on_new_connection(&other, 0));
+            assert!(!http_request_goes_on_new_connection(&late_elsewhere, 0));
+        });
+    }
+
+    // -- A request is late when it is silent, never because its block is large or the line slow --
+
+    /// A block of a few hundred bytes, which a provider can send in pieces.
+    fn block_in_pieces(label: &str) -> (Vec<u8>, Cid) {
+        let mut data = format!("{label}: ").into_bytes();
+        data.extend(std::iter::repeat_n(b'x', 480));
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, &data);
+        (data, cid)
+    }
+
+    /// A site's session on `provider` (its first block fetched), and a retriever whose late time
+    /// is `late_after`.
+    async fn session_on(
+        provider: &BlockProvider,
+        late_after: Duration,
+    ) -> (HttpRetriever, Routing, BlockPartition) {
+        let routing = Routing::spawn(&[provider]).await;
+        let (mut retriever, _store) = retriever_for(&routing);
+        retriever.http_provider_late_after_override = Some(late_after);
+        let site = keyed("site-a");
+        let first = provider.serve(b"first block of a site");
+        fetch(&retriever, &site, &first).await;
+        assert_eq!((routing.lookups(), provider.requests()), (1, 1));
+        (retriever, routing, site)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_block_arriving_in_pieces_over_four_late_times_is_one_request_and_no_lookup()
+    {
+        let provider = BlockProvider::spawn().await;
+        // A piece every 50 ms, ten times under the late time, for five late times in all.
+        let late_after = Duration::from_millis(500);
+        let (retriever, routing, site) = session_on(&provider, late_after).await;
+        let (data, cid) = block_in_pieces("arriving in pieces");
+        provider.answer(
+            &cid,
+            Answer::InPieces(data.clone(), 50, Duration::from_millis(50)),
+        );
+
+        let started = Instant::now();
+        let (fetched, source) = fetch(&retriever, &site, &cid).await;
+
+        assert_eq!(fetched, data);
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert!(
+            started.elapsed() >= late_after * 4,
+            "the block took over four late times, with no silence as long as one: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(provider.requests(), 2, "one request for the block");
+        assert_eq!(routing.lookups(), 1, "no lookup started");
+        assert!(new_connection_requests(&retriever).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_block_that_stops_arriving_is_late_one_late_time_after_its_last_piece() {
+        let provider = BlockProvider::spawn().await;
+        let late_after = Duration::from_millis(300);
+        let (retriever, routing, site) = session_on(&provider, late_after).await;
+        let (data, cid) = block_in_pieces("stopping");
+        // Two pieces, the last at 200 ms, then nothing for the first request for the block.
+        provider.answer(
+            &cid,
+            Answer::PiecesThenSilenceForTheFirstRequest(
+                data.clone(),
+                2,
+                Duration::from_millis(100),
+            ),
+        );
+
+        let started = Instant::now();
+        let (fetched, source) = fetch(&retriever, &site, &cid).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(fetched, data);
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert!(
+            elapsed >= Duration::from_millis(200) + late_after - Duration::from_millis(50),
+            "the lookup waited a late time past the last piece, not past the request: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(routing.lookups(), 2, "the lookup started");
+        assert_eq!(
+            provider.requests(),
+            3,
+            "the first block, the silent request, and the lookup's duplicate"
+        );
+        assert_eq!(
+            new_connection_requests(&retriever),
+            vec![provider.base.clone()],
+            "the duplicate went on a new connection"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_single_providers_block_arriving_in_pieces_over_four_late_times_is_sent_one_request()
+    {
+        let provider = BlockProvider::spawn().await;
+        let mut retriever = retriever_with_no_routing();
+        // A piece every 50 ms, ten times under the late time, for five late times in all.
+        let late_after = Duration::from_millis(500);
+        retriever.http_provider_late_after_override = Some(late_after);
+        let (data, cid) = block_in_pieces("arriving in pieces");
+        provider.answer(
+            &cid,
+            Answer::InPieces(data.clone(), 50, Duration::from_millis(50)),
+        );
+
+        let started = Instant::now();
+        let (block, source) = retriever
+            .fetch_from_providers_with_source(&cid, &[single_provider(&provider)], None)
+            .await
+            .unwrap();
+
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(block.data(), data);
+        assert!(
+            started.elapsed() >= late_after * 4,
+            "{:?}",
+            started.elapsed()
+        );
+        assert_eq!(provider.requests(), 1, "no duplicate was sent");
+        assert!(new_connection_requests(&retriever).is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_single_providers_block_that_stops_arriving_is_repeated_one_late_time_after_its_last_piece(
+    ) {
+        let provider = BlockProvider::spawn().await;
+        let mut retriever = retriever_with_no_routing();
+        let late_after = Duration::from_millis(300);
+        retriever.http_provider_late_after_override = Some(late_after);
+        let (data, cid) = block_in_pieces("stopping");
+        provider.answer(
+            &cid,
+            Answer::PiecesThenSilenceForTheFirstRequest(
+                data.clone(),
+                2,
+                Duration::from_millis(100),
+            ),
+        );
+
+        let started = Instant::now();
+        let (block, source) = retriever
+            .fetch_from_providers_with_source(&cid, &[single_provider(&provider)], None)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(block.data(), data);
+        assert!(
+            elapsed >= Duration::from_millis(200) + late_after - Duration::from_millis(50),
+            "the duplicate waited a late time past the last piece, not past the request: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert_eq!(provider.requests(), 2);
+        assert_eq!(
+            new_connection_requests(&retriever),
+            vec![provider.base.clone()]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_single_provider_that_sends_nothing_is_repeated_after_one_late_time() {
+        let provider = BlockProvider::spawn().await;
+        let mut retriever = retriever_with_no_routing();
+        let late_after = Duration::from_millis(300);
+        retriever.http_provider_late_after_override = Some(late_after);
+        let data = b"a block its provider holds back the first time";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        provider.answer(
+            &cid,
+            Answer::AfterForTheFirstRequest(Duration::from_secs(30), data.to_vec()),
+        );
+
+        let started = Instant::now();
+        let (block, _) = retriever
+            .fetch_from_providers_with_source(&cid, &[single_provider(&provider)], None)
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(block.data(), data);
+        assert!(
+            elapsed >= late_after - Duration::from_millis(20) && elapsed < Duration::from_secs(3),
+            "{elapsed:?}"
+        );
+        assert_eq!(provider.requests(), 2);
+        assert_eq!(
+            new_connection_requests(&retriever),
+            vec![provider.base.clone()]
+        );
+    }
+
+    /// One request for `cid` to `base` by each client the node has: reqwest, which it runs on
+    /// every target but WASI, and the WASI one, which tests run natively too. Each with the time
+    /// it took.
+    async fn by_each_client(
+        retriever: &HttpRetriever,
+        cid: &Cid,
+        base: &Url,
+    ) -> Vec<(&'static str, Result<Block>, Duration)> {
+        let trace = || {
+            HttpProviderCandidateCancelTrace::new(
+                *cid,
+                base.clone(),
+                HttpProviderCandidateTrace {
+                    provider_index: 0,
+                    attempt_index: 0,
+                    original_provider_index: 0,
+                    score_elapsed: None,
+                },
+            )
+        };
+        let mut results = Vec::new();
+        let started = Instant::now();
+        let mut cancel_trace = trace();
+        let result = retriever
+            .fetch_from_http_provider(cid, base, &mut cancel_trace, false, &ProgressMark::new())
+            .await
+            .map(|(block, _)| block);
+        cancel_trace.complete();
+        results.push(("reqwest", result, started.elapsed()));
+        let started = Instant::now();
+        let mut cancel_trace = trace();
+        let result = retriever
+            .fetch_from_http_provider_with_wasi_client(
+                cid,
+                base,
+                &mut cancel_trace,
+                false,
+                &ProgressMark::new(),
+            )
+            .await
+            .map(|(block, _)| block);
+        cancel_trace.complete();
+        results.push(("wasi", result, started.elapsed()));
+        results
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_block_taking_longer_than_the_silence_limit_in_all_arrives_when_its_pieces_are_closer_than_it(
+    ) {
+        let provider = BlockProvider::spawn().await;
+        let mut retriever = retriever_with_no_routing();
+        retriever.http_provider_max_silence_override = Some(Duration::from_millis(300));
+        let (data, cid) = block_in_pieces("slow line");
+        provider.answer(
+            &cid,
+            Answer::InPieces(data.clone(), 8, Duration::from_millis(100)),
+        );
+
+        for (client, result, elapsed) in by_each_client(&retriever, &cid, &provider.base).await {
+            let block = result.unwrap_or_else(|err| panic!("{client}: {err}"));
+            assert_eq!(block.data(), data, "{client}");
+            assert!(
+                elapsed >= Duration::from_millis(700),
+                "{client}: the body took over twice the limit in all: {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_block_that_stops_for_longer_than_the_silence_limit_fails_as_a_timeout() {
+        let provider = BlockProvider::spawn().await;
+        let mut retriever = retriever_with_no_routing();
+        retriever.http_provider_max_silence_override = Some(Duration::from_millis(300));
+        let (data, stops) = block_in_pieces("stops");
+        provider.answer(
+            &stops,
+            Answer::PiecesThenSilence(data, 2, Duration::from_millis(100)),
+        );
+        let (_, never) = block_in_pieces("never");
+        provider.answer(&never, Answer::Silence);
+
+        for (client, result, elapsed) in by_each_client(&retriever, &stops, &provider.base).await {
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{client}: it arrived"));
+            assert_eq!(err.kind(), FetchFailureKind::Timeout, "{client}: {err}");
+            assert!(
+                elapsed >= Duration::from_millis(450) && elapsed < Duration::from_secs(3),
+                "{client}: the limit counts from the last piece, at 200 ms: {elapsed:?}"
+            );
+        }
+        for (client, result, elapsed) in by_each_client(&retriever, &never, &provider.base).await {
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{client}: it arrived"));
+            assert_eq!(err.kind(), FetchFailureKind::Timeout, "{client}: {err}");
+            assert!(
+                elapsed >= Duration::from_millis(280) && elapsed < Duration::from_secs(3),
+                "{client}: no head at all: {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_whole_request_ceiling_still_ends_a_body_that_trickles_forever() {
+        let provider = BlockProvider::spawn().await;
+        let mut retriever = retriever_with_no_routing();
+        retriever.http_provider_max_silence_override = Some(Duration::from_millis(400));
+        retriever.http_provider_request_ceiling_override = Some(Duration::from_millis(800));
+        let (_, cid) = block_in_pieces("trickling");
+        provider.answer(&cid, Answer::Trickle(Duration::from_millis(100)));
+
+        for (client, result, elapsed) in by_each_client(&retriever, &cid, &provider.base).await {
+            let err = result
+                .err()
+                .unwrap_or_else(|| panic!("{client}: it arrived"));
+            assert_eq!(err.kind(), FetchFailureKind::Timeout, "{client}: {err}");
+            assert!(
+                elapsed >= Duration::from_millis(750) && elapsed < Duration::from_secs(3),
+                "{client}: the pieces kept the silence limit from ending it: {elapsed:?}"
+            );
+        }
+    }
+
+    // Paused time: the movements and the silence are decided by the order of the timers, never
+    // by how long a loaded machine takes to run them.
+    #[tokio::test(start_paused = true)]
+    async fn a_request_is_late_when_it_stops_and_never_while_it_moves() {
+        let progress = ProgressMark::new();
+        let headers: FirstHeaders = Arc::new(tokio::sync::watch::Sender::new(None));
+        let (late_after, stalled_after) = (Duration::from_millis(200), Duration::from_millis(600));
+        let started = tokio::time::Instant::now();
+        let moving = async {
+            // 400 ms with no head, never 200 ms without moving.
+            for _ in 0..5 {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                progress.touch();
+            }
+            headers.send_replace(Some((0, 0)));
+            // Its body stands still for longer than a head may, and goes on once.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            progress.touch();
+            std::future::pending::<()>().await
+        };
+
+        tokio::select! {
+            _ = moving => unreachable!("it never ends"),
+            _ = late(&progress, &headers, late_after, stalled_after) => {}
+        }
+
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_millis(1500) && elapsed < Duration::from_millis(1510),
+            "counted from the last movement, at 900 ms: {elapsed:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_request_that_is_sent_nothing_is_late_after_its_late_time() {
+        let progress = ProgressMark::new();
+        let headers: FirstHeaders = Arc::new(tokio::sync::watch::Sender::new(None));
+        let started = tokio::time::Instant::now();
+
+        late(&progress, &headers, Duration::from_millis(200), HTTP_PROVIDER_STALLED_AFTER).await;
+
+        assert!(started.elapsed() < Duration::from_millis(210));
+    }
+
+    // -- A session request that is slow in total is checked against the lookup, one at a time --
+
+    /// What a site's session holds about the HTTP provider `base`.
+    #[derive(Debug, PartialEq)]
+    struct SessionState {
+        checks_lost_in_a_row: u32,
+        checks_kept_in_a_row: u32,
+        misses_in_a_row: u32,
+        next_check_at: Option<TimerInstant>,
+    }
+
+    /// `None` when `base` is not in the session of "site-a", the site `session_on` makes.
+    fn session_state(retriever: &HttpRetriever, base: &Url) -> Option<SessionState> {
+        retriever
+            .lock_site_sessions()
+            .provider(&session_key("site-a"), base)
+            .map(|provider| SessionState {
+                checks_lost_in_a_row: provider.checks_lost_in_a_row,
+                checks_kept_in_a_row: provider.checks_kept_in_a_row,
+                misses_in_a_row: provider.misses_in_a_row,
+                next_check_at: provider.next_check_at,
+            })
+    }
+
+    /// A block that `holder` has whole.
+    fn held_by(holder: &BlockProvider, label: &str) -> (Vec<u8>, Cid) {
+        let (data, cid) = block_in_pieces(label);
+        holder.answer(&cid, Answer::Block(data.clone()));
+        (data, cid)
+    }
+
+    /// A block that `slow` sends in `parts` pieces `pause` apart, and `holder` has whole.
+    fn slow_block(
+        slow: &BlockProvider,
+        holder: &BlockProvider,
+        label: &str,
+        parts: usize,
+        pause: Duration,
+    ) -> (Vec<u8>, Cid) {
+        let (data, cid) = held_by(holder, label);
+        slow.answer(&cid, Answer::InPieces(data.clone(), parts, pause));
+        (data, cid)
+    }
+
+    #[test]
+    fn a_check_is_lost_only_to_a_source_other_than_the_provider_and_the_store() {
+        let end = |source, own| slow_check_end_for_lookup_block(source, own).outcome();
+        assert_eq!(
+            end(RetrievalSource::HttpProvider, false),
+            SlowCheckOutcome::Lost
+        );
+        assert_eq!(end(RetrievalSource::Bitswap, false), SlowCheckOutcome::Lost);
+        assert_eq!(
+            end(RetrievalSource::HttpProvider, true),
+            SlowCheckOutcome::Kept
+        );
+        assert_eq!(
+            end(RetrievalSource::Cache, false),
+            SlowCheckOutcome::Kept,
+            "a block that reached the store while the lookup ran was most likely the session's"
+        );
+    }
+
+    #[test]
+    fn the_gap_between_checks_doubles_from_the_first_and_stops_at_its_cap() {
+        let first = Duration::from_secs(10);
+        let max = Duration::from_secs(120);
+        let gap = |kept| site_session_check_gap(kept, first, max).as_secs();
+        assert_eq!(
+            (0..8).map(gap).collect::<Vec<_>>(),
+            vec![0, 10, 20, 40, 80, 120, 120, 120]
+        );
+        assert_eq!(gap(u32::MAX), 120, "no run of checks overflows the gap");
+        assert_eq!(
+            site_session_check_gap(1, Duration::from_millis(40), max),
+            Duration::from_millis(40)
+        );
+    }
+
+    #[test]
+    fn a_check_kept_puts_the_next_off_by_a_doubling_gap_and_a_lost_one_puts_it_back_to_none() {
+        let mut sessions = SiteSessions::default();
+        let key = session_key("site-a");
+        let (one, two) = (provider_url("one"), provider_url("two"));
+        let now = Instant::now();
+        sessions.record_served(&key, &one, now);
+        sessions.record_served(&key, &two, now);
+        let at = TimerInstant::now();
+        let first = Duration::from_secs(10);
+        let next = |sessions: &SiteSessions| {
+            sessions
+                .next_check_at(&key, &one)
+                .expect("in the session")
+                .map(|next| next.saturating_duration_since(at).as_secs())
+        };
+        assert_eq!(
+            next(&sessions),
+            None,
+            "a new provider may be checked at once"
+        );
+
+        for expected in [10, 20, 40, 80, 120, 120] {
+            sessions.record_check(&key, &one, SlowCheckOutcome::Kept, at, first);
+            assert_eq!(next(&sessions), Some(expected));
+        }
+        sessions.record_check(&key, &one, SlowCheckOutcome::Lost, at, first);
+        assert_eq!(next(&sessions), None, "a lost check ends the gap");
+        sessions.record_check(&key, &one, SlowCheckOutcome::Kept, at, first);
+        assert_eq!(next(&sessions), Some(10), "and the gap starts again");
+    }
+
+    #[test]
+    fn three_lost_checks_in_a_row_take_a_provider_out_and_a_kept_one_ends_the_run() {
+        let mut sessions = SiteSessions::default();
+        let key = session_key("site-a");
+        let (one, two) = (provider_url("one"), provider_url("two"));
+        let now = Instant::now();
+        let at = TimerInstant::now();
+        let gap = Duration::from_millis(1);
+        sessions.record_served(&key, &one, now);
+        sessions.record_served(&key, &two, now);
+
+        sessions.record_check(&key, &one, SlowCheckOutcome::Lost, at, gap);
+        sessions.record_check(&key, &one, SlowCheckOutcome::Lost, at, gap);
+        sessions.record_check(&key, &one, SlowCheckOutcome::Kept, at, gap);
+        sessions.record_check(&key, &one, SlowCheckOutcome::Lost, at, gap);
+        sessions.record_check(&key, &one, SlowCheckOutcome::Lost, at, gap);
+        assert!(
+            sessions.ranked_providers(&key, now).contains(&one),
+            "a kept check in between ended the run"
+        );
+        sessions.record_check(&key, &one, SlowCheckOutcome::Lost, at, gap);
+        assert_eq!(sessions.ranked_providers(&key, now), vec![two.clone()]);
+        assert!(sessions.check_turn(&key, &one).is_none());
+        assert!(sessions.next_check_at(&key, &one).is_none());
+    }
+
+    #[test]
+    fn a_block_served_unchecked_changes_neither_the_lost_checks_nor_the_gap_but_ends_the_misses() {
+        let mut sessions = SiteSessions::default();
+        let key = session_key("site-a");
+        let (lost, kept) = (provider_url("lost"), provider_url("kept"));
+        let now = Instant::now();
+        let at = TimerInstant::now();
+        let gap = Duration::from_secs(10);
+        sessions.record_served(&key, &lost, now);
+        sessions.record_served(&key, &kept, now);
+        sessions.record_check(&key, &lost, SlowCheckOutcome::Lost, at, gap);
+        sessions.record_check(&key, &lost, SlowCheckOutcome::Lost, at, gap);
+        sessions.record_miss(&key, &lost);
+        sessions.record_miss(&key, &lost);
+        sessions.record_check(&key, &kept, SlowCheckOutcome::Kept, at, gap);
+        sessions.record_check(&key, &kept, SlowCheckOutcome::Kept, at, gap);
+        let next_check = sessions.next_check_at(&key, &kept).unwrap();
+        assert_eq!(next_check, Some(at + Duration::from_secs(20)));
+
+        sessions.record_served(&key, &lost, now);
+        sessions.record_served(&key, &kept, now);
+
+        let provider = sessions.provider(&key, &lost).unwrap();
+        assert_eq!(
+            provider.misses_in_a_row, 0,
+            "a block ends the run of misses"
+        );
+        assert_eq!(
+            provider.checks_lost_in_a_row, 2,
+            "and not the run of lost checks"
+        );
+        let provider = sessions.provider(&key, &kept).unwrap();
+        assert_eq!(provider.checks_kept_in_a_row, 2);
+        assert_eq!(provider.next_check_at, next_check, "nor the gap");
+        sessions.record_check(&key, &lost, SlowCheckOutcome::Lost, at, gap);
+        assert!(
+            sessions.provider(&key, &lost).is_none(),
+            "the third lost check, blocks served in between, took it out"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_block_that_keeps_arriving_slowly_is_answered_by_the_lookup_after_the_slow_time(
+    ) {
+        let slow = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        // Never late: a piece every 100 ms, against a late time of 30 seconds.
+        let (mut retriever, routing, site) = session_on(&slow, Duration::from_secs(30)).await;
+        let slow_after = Duration::from_millis(400);
+        retriever.site_session_slow_after_override = Some(slow_after);
+        // One place: the lookup's request can only go out when the session request has given its
+        // place back.
+        retriever.http_provider_fetch_limiter = Arc::new(tokio::sync::Semaphore::new(1));
+        retriever.http_provider_fetch_limit = 1;
+        routing.list(&[&other]);
+        // The slow request would take 4 seconds, ten times the slow time.
+        let (data, cid) = slow_block(
+            &slow,
+            &other,
+            "slow in total",
+            40,
+            Duration::from_millis(100),
+        );
+
+        let started = Instant::now();
+        let (fetched, source) = fetch(&retriever, &site, &cid).await;
+        let elapsed = started.elapsed();
+
+        assert_eq!(fetched, data);
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(
+            other.requests(),
+            1,
+            "the block came from the second provider"
+        );
+        assert_eq!(routing.lookups(), 2);
+        assert!(
+            elapsed >= slow_after,
+            "the lookup started at the slow time: {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "not at the end of the slow request, which takes 4 seconds: {elapsed:?}"
+        );
+        let state = session_state(&retriever, &slow.base).expect("still in the session");
+        assert_eq!(state.checks_lost_in_a_row, 1, "the lookup won the check");
+        assert_eq!(state.misses_in_a_row, 0, "a lost check is no miss");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn four_slow_requests_of_a_site_start_one_check_while_the_first_runs() {
+        let slow = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let (mut retriever, routing, site) = session_on(&slow, Duration::from_secs(30)).await;
+        retriever.site_session_slow_after_override = Some(Duration::from_millis(300));
+        retriever.site_session_check_gap_override = Some(Duration::from_secs(30));
+        routing.list(&[&other]);
+        // The slow provider takes 6 seconds for each. The other holds each, and keeps it back for
+        // 20, so that the first check is still running when the session requests end.
+        let blocks = (0..4)
+            .map(|index| {
+                let (data, cid) = block_in_pieces(&format!("slow {index}"));
+                slow.answer(
+                    &cid,
+                    Answer::InPieces(data.clone(), 60, Duration::from_millis(100)),
+                );
+                other.answer(&cid, Answer::After(Duration::from_secs(20), data.clone()));
+                (data, cid)
+            })
+            .collect::<Vec<_>>();
+
+        let fetches =
+            futures::future::join_all(blocks.iter().map(|(_, cid)| fetch(&retriever, &site, cid)));
+        tokio::pin!(fetches);
+        tokio::select! {
+            _ = &mut fetches => panic!("the fetches ended before the slow requests could"),
+            _ = tokio::time::sleep(Duration::from_millis(1500)) => {}
+        }
+        assert_eq!(
+            routing.lookups(),
+            2,
+            "while the first check runs the lookup has been asked for one block, not four"
+        );
+        assert_eq!(other.requests(), 1);
+
+        let fetched = fetches.await;
+
+        for ((data, source), (expected, _)) in fetched.iter().zip(&blocks) {
+            assert_eq!(data, expected);
+            assert_eq!(*source, RetrievalSource::HttpProvider);
+        }
+        assert_eq!(
+            routing.lookups(),
+            2,
+            "the requests that answered left the queue for a check"
+        );
+        assert_eq!(other.requests(), 1);
+        let state = session_state(&retriever, &slow.base).expect("still in the session");
+        assert_eq!(state.checks_lost_in_a_row, 0);
+        assert_eq!(state.checks_kept_in_a_row, 1, "one check, which it won");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_lost_checks_take_a_provider_out_though_it_served_blocks_unchecked_in_between() {
+        let slow = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let (mut retriever, routing, site) = session_on(&slow, Duration::from_secs(30)).await;
+        retriever.site_session_slow_after_override = Some(Duration::from_millis(300));
+        // It ranks over the other provider, which the lookup's blocks bring into the session.
+        for index in 0..5 {
+            let cid = slow.serve(&block_bytes("held", index));
+            fetch(&retriever, &site, &cid).await;
+        }
+        routing.list(&[&other]);
+
+        for round in 0..3u32 {
+            let (data, cid) = slow_block(
+                &slow,
+                &other,
+                &format!("slow {round}"),
+                30,
+                Duration::from_millis(100),
+            );
+            let (fetched, source) = fetch(&retriever, &site, &cid).await;
+            assert_eq!((fetched, source), (data, RetrievalSource::HttpProvider));
+            let state = session_state(&retriever, &slow.base);
+            if round < 2 {
+                assert_eq!(state.unwrap().checks_lost_in_a_row, round + 1);
+                let before = slow.requests();
+                let unchecked = slow.serve(&block_bytes("unchecked", round as usize));
+                fetch(&retriever, &site, &unchecked).await;
+                assert_eq!(slow.requests(), before + 1, "the slow provider served it");
+                assert_eq!(
+                    session_state(&retriever, &slow.base)
+                        .unwrap()
+                        .checks_lost_in_a_row,
+                    round + 1,
+                    "a block it served unchecked did not end the run of lost checks"
+                );
+            } else {
+                assert!(state.is_none(), "the third lost check took it out");
+            }
+        }
+
+        let asked = slow.requests();
+        let lookups = routing.lookups();
+        let cid = other.serve(&block_bytes("after", 0));
+        fetch(&retriever, &site, &cid).await;
+        assert_eq!(slow.requests(), asked, "it is no longer asked");
+        assert_eq!(
+            routing.lookups(),
+            lookups,
+            "the other provider is the session's now"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_requests_waiting_on_a_provider_that_left_go_through_the_lookup_alone() {
+        let slow = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let (mut retriever, routing, site) = session_on(&slow, Duration::from_secs(30)).await;
+        retriever.site_session_slow_after_override = Some(Duration::from_millis(300));
+        routing.list(&[&other]);
+        // Each takes 6 seconds from the slow provider; the other has each whole.
+        let blocks = (0..4)
+            .map(|index| {
+                slow_block(
+                    &slow,
+                    &other,
+                    &format!("slow {index}"),
+                    60,
+                    Duration::from_millis(100),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let started = Instant::now();
+        let fetched =
+            futures::future::join_all(blocks.iter().map(|(_, cid)| fetch(&retriever, &site, cid)))
+                .await;
+        let elapsed = started.elapsed();
+
+        for ((data, source), (expected, _)) in fetched.iter().zip(&blocks) {
+            assert_eq!(data, expected);
+            assert_eq!(*source, RetrievalSource::HttpProvider);
+        }
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "the fourth did not wait for its slow request, which takes 6 seconds: {elapsed:?}"
+        );
+        assert!(
+            session_state(&retriever, &slow.base).is_none(),
+            "three checks lost in a row"
+        );
+        assert_eq!(
+            routing.lookups(),
+            1 + 4,
+            "the first block, three checks, and the fourth request alone"
+        );
+        assert_eq!(other.requests(), 4);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_request_whose_turn_comes_when_its_provider_is_skipped_goes_to_the_lookup_and_records_nothing(
+    ) {
+        let slow = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&slow]).await;
+        let (mut retriever, _store) = retriever_for(&routing);
+        retriever.http_provider_late_after_override = Some(Duration::from_secs(30));
+        retriever.site_session_slow_after_override = Some(Duration::from_millis(300));
+        let site = keyed("site-a");
+        let first = slow.serve(b"first block of a site");
+        fetch(&retriever, &site, &first).await;
+        routing.list(&[&other]);
+        // Each block takes 6 seconds from the slow provider, and 1.5 from the other.
+        let blocks = (0..2)
+            .map(|index| {
+                let (data, cid) = block_in_pieces(&format!("slow {index}"));
+                slow.answer(
+                    &cid,
+                    Answer::InPieces(data.clone(), 60, Duration::from_millis(100)),
+                );
+                other.answer(
+                    &cid,
+                    Answer::After(Duration::from_millis(1500), data.clone()),
+                );
+                (data, cid)
+            })
+            .collect::<Vec<_>>();
+
+        let fetches =
+            futures::future::join_all(blocks.iter().map(|(_, cid)| fetch(&retriever, &site, cid)));
+        tokio::pin!(fetches);
+        // The first request to be checked has its lookup asking the other provider: the
+        // provider is marked now, while the second request waits for its turn.
+        let marked = async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while other.requests() == 0 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .expect("no check ever asked the other provider");
+            retriever.set_aside.refuse(slow.base.as_str());
+        };
+        let (fetched, ()) = futures::future::join(&mut fetches, marked).await;
+
+        for ((data, source), (expected, _)) in fetched.iter().zip(&blocks) {
+            assert_eq!(data, expected);
+            assert_eq!(*source, RetrievalSource::HttpProvider);
+        }
+        let state = session_state(&retriever, &slow.base).expect("skipped, not out of the session");
+        assert_eq!(
+            state.checks_lost_in_a_row, 1,
+            "the second request recorded nothing: only the first check was lost"
+        );
+        assert_eq!(state.misses_in_a_row, 0);
+        assert_eq!(
+            other.requests(),
+            2,
+            "its check, and the request that went alone"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_check_the_session_request_wins_loses_nothing_and_the_next_waits_for_the_gap() {
+        let slow = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let (mut retriever, routing, site) = session_on(&slow, Duration::from_secs(30)).await;
+        retriever.site_session_slow_after_override = Some(Duration::from_millis(300));
+        retriever.site_session_check_gap_override = Some(Duration::from_secs(3));
+        routing.list(&[&other]);
+        // The other provider has each block and keeps it back for 20 seconds.
+        let held_back = |label: &str, parts: usize| {
+            let (data, cid) = block_in_pieces(label);
+            slow.answer(
+                &cid,
+                Answer::InPieces(data.clone(), parts, Duration::from_millis(100)),
+            );
+            other.answer(&cid, Answer::After(Duration::from_secs(20), data.clone()));
+            (data, cid)
+        };
+
+        // 1.2 seconds from the slow provider: checked at 300 ms, and the session request wins.
+        let (data, cid) = held_back("first", 12);
+        assert_eq!(fetch(&retriever, &site, &cid).await.0, data);
+        assert_eq!(other.requests(), 1, "the check's lookup was asked");
+        let state = session_state(&retriever, &slow.base).unwrap();
+        assert_eq!(state.checks_lost_in_a_row, 0, "no check was lost");
+        assert_eq!(state.checks_kept_in_a_row, 1);
+        let next_check = state.next_check_at.expect("the gap is set");
+
+        // 0.8 seconds: slow at 300 ms, but the gap is 3 seconds from the first check's end.
+        let (data, cid) = held_back("second", 8);
+        assert_eq!(fetch(&retriever, &site, &cid).await.0, data);
+        assert!(TimerInstant::now() < next_check, "it ended within the gap");
+        assert_eq!(other.requests(), 1, "no check started within the gap");
+
+        // After the gap a slow request is checked again.
+        tokio::time::sleep_until(next_check).await;
+        let (data, cid) = held_back("third", 20);
+        assert_eq!(fetch(&retriever, &site, &cid).await.0, data);
+        assert_eq!(other.requests(), 2, "a check started after the gap");
+        let state = session_state(&retriever, &slow.base).unwrap();
+        assert_eq!(
+            state.checks_kept_in_a_row, 2,
+            "the gap doubles: 3 seconds, then 6"
+        );
+        assert!(
+            state.next_check_at.unwrap() >= next_check + Duration::from_secs(5),
+            "the next check is a doubled gap from the end of the third"
+        );
+        assert_eq!(routing.lookups(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_check_whose_lookup_brings_the_session_providers_own_block_loses_nothing() {
+        let provider = BlockProvider::spawn().await;
+        let (mut retriever, routing, site) = session_on(&provider, Duration::from_secs(30)).await;
+        retriever.site_session_slow_after_override = Some(Duration::from_millis(300));
+        retriever.site_session_check_gap_override = Some(Duration::from_millis(1));
+        // The lookup lists the session provider, and its duplicate request is answered at once.
+
+        for round in 0..4 {
+            let (data, cid) = block_in_pieces(&format!("slow once {round}"));
+            provider.answer(
+                &cid,
+                Answer::InPiecesForTheFirstRequest(data.clone(), 30, Duration::from_millis(100)),
+            );
+            let started = Instant::now();
+            let (fetched, source) = fetch(&retriever, &site, &cid).await;
+            assert_eq!((fetched, source), (data, RetrievalSource::HttpProvider));
+            assert!(
+                started.elapsed() < Duration::from_millis(1500),
+                "the duplicate brought the block, not the first request, which takes 3 seconds"
+            );
+        }
+
+        let state = session_state(&retriever, &provider.base).expect("still in the session");
+        assert_eq!(
+            state.checks_lost_in_a_row, 0,
+            "its own block loses no check"
+        );
+        assert_eq!(state.misses_in_a_row, 0);
+        assert_eq!(state.checks_kept_in_a_row, 4);
+        assert_eq!(routing.lookups(), 1 + 4);
+        assert_eq!(
+            new_connection_requests(&retriever),
+            vec![provider.base.clone(); 4],
+            "each check's duplicate went on a connection of its own"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_request_whose_lookup_brings_the_session_providers_own_block_is_no_miss() {
+        let provider = BlockProvider::spawn().await;
+        let (retriever, _routing, site) = session_on(&provider, Duration::from_millis(300)).await;
+
+        for round in 0..4 {
+            let (data, cid) = block_in_pieces(&format!("silent once {round}"));
+            provider.answer(
+                &cid,
+                Answer::PiecesThenSilenceForTheFirstRequest(
+                    data.clone(),
+                    2,
+                    Duration::from_millis(100),
+                ),
+            );
+            let (fetched, source) = fetch(&retriever, &site, &cid).await;
+            assert_eq!((fetched, source), (data, RetrievalSource::HttpProvider));
+        }
+
+        let state = session_state(&retriever, &provider.base)
+            .expect("four late requests it answered itself did not take it out");
+        assert_eq!(state.misses_in_a_row, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sixteen_slow_requests_to_the_only_provider_end_with_their_own_answers_and_one_check() {
+        let provider = BlockProvider::spawn().await;
+        let (mut retriever, routing, site) = session_on(&provider, Duration::from_secs(30)).await;
+        retriever.site_session_slow_after_override = Some(Duration::from_millis(300));
+        retriever.site_session_check_gap_override = Some(Duration::from_secs(6));
+        // No other source: every block takes 1.6 seconds from the one provider, which lists itself.
+        let blocks = (0..16)
+            .map(|index| {
+                let (data, cid) = block_in_pieces(&format!("slow line {index}"));
+                provider.answer(
+                    &cid,
+                    Answer::InPieces(data.clone(), 20, Duration::from_millis(80)),
+                );
+                (data, cid)
+            })
+            .collect::<Vec<_>>();
+
+        let fetched =
+            futures::future::join_all(blocks.iter().map(|(_, cid)| fetch(&retriever, &site, cid)))
+                .await;
+
+        for ((data, source), (expected, _)) in fetched.iter().zip(&blocks) {
+            assert_eq!(data, expected);
+            assert_eq!(*source, RetrievalSource::HttpProvider);
+        }
+        assert!(
+            routing.lookups() <= 2,
+            "the lookup was asked at most once in the first gap: {}",
+            routing.lookups()
+        );
+        assert!(
+            new_connection_requests(&retriever).len() <= 1,
+            "at most one duplicate"
+        );
+        let state = session_state(&retriever, &provider.base).expect("still in the session");
+        assert_eq!(state.checks_lost_in_a_row, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_check_dropped_before_it_ends_records_nothing_and_frees_the_turn() {
+        let slow = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let (mut retriever, routing, site) = session_on(&slow, Duration::from_secs(30)).await;
+        retriever.site_session_slow_after_override = Some(Duration::from_millis(300));
+        routing.list(&[&other]);
+        let (data, cid) = block_in_pieces("abandoned");
+        slow.answer(
+            &cid,
+            Answer::InPieces(data.clone(), 60, Duration::from_millis(100)),
+        );
+        other.answer(&cid, Answer::After(Duration::from_secs(20), data));
+
+        // Dropped while the check's lookup waits for the other provider. A caller that goes away
+        // drops no fetch (it runs in a task of its own), so this is the fetch itself.
+        let scoped = retriever.scoped(site.clone());
+        let abandoned = tokio::time::timeout(
+            Duration::from_millis(1500),
+            scoped.fetch_block_uncached_with_source(&cid, None, Instant::now()),
+        )
+        .await;
+
+        assert!(abandoned.is_err(), "the fetch was still running");
+        assert_eq!(other.requests(), 1, "the check had started");
+        let state = session_state(&retriever, &slow.base).unwrap();
+        assert_eq!(state.checks_lost_in_a_row, 0);
+        assert_eq!(state.checks_kept_in_a_row, 0);
+        assert_eq!(state.next_check_at, None);
+        let turn = retriever
+            .lock_site_sessions()
+            .check_turn(&session_key("site-a"), &slow.base)
+            .unwrap();
+        assert_eq!(turn.available_permits(), 1, "the turn is free");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_provider_marked_while_a_request_waits_for_a_place_is_not_asked_by_that_request() {
+        let slow = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&slow]).await;
+        let (mut retriever, _store) = retriever_for(&routing);
+        retriever.http_provider_late_after_override = Some(Duration::from_secs(30));
+        retriever.http_provider_fetch_limiter = Arc::new(tokio::sync::Semaphore::new(1));
+        retriever.http_provider_fetch_limit = 1;
+        let site = keyed("site-a");
+        let first = slow.serve(b"first block of a site");
+        fetch(&retriever, &site, &first).await;
+        routing.list(&[&other]);
+        // The one place is held for 1.5 seconds by a block the session provider serves.
+        let holder = slow.serve(b"the block that holds the place");
+        slow.answer(
+            &holder,
+            Answer::After(
+                Duration::from_millis(1500),
+                b"the block that holds the place".to_vec(),
+            ),
+        );
+        let waiting = other.serve(b"the block that waits for the place");
+        slow.serve(b"the block that waits for the place");
+        let asked_before = slow.requests();
+
+        let holding = fetch(&retriever, &site, &holder);
+        let waits = async {
+            tokio::time::timeout(Duration::from_secs(20), async {
+                while slow.requests() == asked_before {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the request holding the place never reached the provider");
+            let waiting_fetch = fetch(&retriever, &site, &waiting);
+            tokio::pin!(waiting_fetch);
+            // The request has chosen the session provider and queued for the place.
+            tokio::select! {
+                _ = &mut waiting_fetch => panic!("it needed the place the other request held"),
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+            retriever.set_aside.refuse(slow.base.as_str());
+            waiting_fetch.await
+        };
+        let (_, (data, source)) = futures::future::join(holding, waits).await;
+
+        assert_eq!(data, b"the block that waits for the place");
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(
+            slow.requests(),
+            asked_before + 1,
+            "only the request that held the place asked the provider"
+        );
+        assert_eq!(
+            other.requests(),
+            1,
+            "the waiting request went through the lookup"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_provider_has_left_the_session_finds_no_turn_to_wait_for() {
+        let retriever = retriever_with_no_routing();
+        let key = session_key("site-a");
+        let base = provider_url("one");
+        retriever
+            .lock_site_sessions()
+            .record_served(&key, &base, Instant::now());
+        let turn = retriever
+            .site_session_check_turn_if_asked(&key, &base, false)
+            .expect("it is in the session");
+
+        retriever.lock_site_sessions().remove_provider(&key, &base);
+
+        assert!(retriever
+            .site_session_check_turn_if_asked(&key, &base, false)
+            .is_none());
+        assert!(matches!(
+            retriever
+                .wait_for_site_session_check_turn(&key, &base, false, turn, TimerInstant::now())
+                .await,
+            SiteSessionCheckTurn::ProviderGone
+        ));
+    }
+
+    // -- The shipped client's 404 --
+
+    #[test]
+    fn a_status_of_not_found_or_gone_is_told_from_every_other_failure() {
+        let says_nothing_of_the_server =
+            |err: &RetrievalError| HttpProviderFailure::of(err) == HttpProviderFailure::NotTheServers;
+        for status in [404, 410, 451] {
+            let err = RetrievalError::HttpStatus(status);
+            assert!(says_nothing_of_the_server(&err), "{status}");
+        }
+        for status in [301, 400, 403, 429, 500, 503] {
+            let err = RetrievalError::HttpStatus(status);
+            assert!(!says_nothing_of_the_server(&err), "{status}");
+        }
+        assert!(!says_nothing_of_the_server(&RetrievalError::HttpClient(
+            WasiHttpError::Timeout
+        )));
+        assert_eq!(
+            RetrievalError::HttpStatus(404).kind(),
+            FetchFailureKind::Retryable,
+            "a 404 is not final: the lookup goes on"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_provider_the_shipped_client_hears_answer_404_is_a_miss_and_is_not_marked() {
+        let session_provider = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let routing = Routing::spawn(&[&session_provider]).await;
+        let (mut retriever, _store) = retriever_for(&routing);
+        retriever.http_provider_reads_with_wasi_client = true;
+        let site = keyed("site-a");
+        let first = session_provider.serve(b"first block of a site");
+        fetch(&retriever, &site, &first).await;
+        routing.list(&[&other]);
+        // The session provider has no answer for it, so it says 404.
+        let (data, cid) = held_by(&other, "lacked by the session provider");
+
+        let (fetched, source) = fetch(&retriever, &site, &cid).await;
+
+        assert_eq!(fetched, data);
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        assert_eq!(
+            session_provider.requests(),
+            2,
+            "it was asked first, and answered 404"
+        );
+        let state = session_state(&retriever, &session_provider.base)
+            .expect("a miss does not take it out of the session");
+        assert_eq!(state.misses_in_a_row, 1);
+        assert_eq!(
+            retriever.set_aside.standing(session_provider.base.as_str()),
+            Standing::Open
+        );
+        assert_eq!(routing.lookups(), 2, "then the lookup found the block");
+    }
+
+    // -- The self-hedge's silence counts from the request going out --
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_single_providers_duplicate_counts_its_delay_from_the_first_request_going_out() {
+        let provider = BlockProvider::spawn().await;
+        let mut retriever = retriever_with_no_routing();
+        let hedge_after = Duration::from_millis(800);
+        retriever.http_provider_late_after_override = Some(hedge_after);
+        // Two places, and both held for twice the delay: the first request cannot go out, and
+        // the delay is over before it does.
+        retriever.http_provider_fetch_limiter = Arc::new(tokio::sync::Semaphore::new(2));
+        retriever.http_provider_fetch_limit = 2;
+        let held = (0..2)
+            .map(|_| {
+                retriever
+                    .http_provider_fetch_limiter
+                    .clone()
+                    .try_acquire_owned()
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let data = b"a block its provider holds back the first time it is asked";
+        let cid = orivon_ipfs_core::cid_from_data(orivon_ipfs_core::CODEC_RAW, data);
+        provider.answer(
+            &cid,
+            Answer::AfterForTheFirstRequest(Duration::from_secs(30), data.to_vec()),
+        );
+
+        let providers = [single_provider(&provider)];
+        let fetch = retriever.fetch_from_providers_with_source(&cid, &providers, None);
+        let release = async {
+            tokio::time::sleep(hedge_after * 2).await;
+            let released_at = Instant::now();
+            drop(held);
+            released_at
+        };
+        let (fetched, released_at) = futures::future::join(fetch, release).await;
+
+        let (block, source) = fetched.unwrap();
+        assert_eq!(block.data(), data);
+        assert_eq!(source, RetrievalSource::HttpProvider);
+        let arrivals = provider.arrivals();
+        assert_eq!(arrivals.len(), 2);
+        assert!(
+            arrivals[0] >= released_at,
+            "the first request had no place before the places were let go"
+        );
+        let apart = arrivals[1].duration_since(arrivals[0]);
+        assert!(
+            apart >= hedge_after / 2,
+            "the duplicate went out {apart:?} after the first request, which is not the delay {hedge_after:?} counted from when it went out"
+        );
+        assert_eq!(
+            new_connection_requests(&retriever),
+            vec![provider.base.clone()]
+        );
+    }
+
+    // -- One body at a time, and set-asides that fit the failure --
+
+    /// Waits until `condition` holds, for ten seconds at the most.
+    async fn wait_for(what: &str, condition: impl Fn() -> bool) {
+        for _ in 0..500 {
+            if condition() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("waited too long for {what}");
+    }
+
+    fn open_requests(provider: &BlockProvider) -> u64 {
+        provider.open.now.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_silent_session_request_is_dropped_once_another_server_is_sending_the_block() {
+        let stopped = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let (retriever, routing, site) = session_on(&stopped, Duration::from_millis(300)).await;
+        routing.list(&[&other]);
+        let (data, cid) = block_in_pieces("stopped half way");
+        stopped.answer(
+            &cid,
+            Answer::PiecesThenSilence(data.clone(), 2, Duration::from_millis(20)),
+        );
+        other.answer(
+            &cid,
+            Answer::InPieces(data.clone(), 30, Duration::from_millis(100)),
+        );
+
+        let fetching = tokio::spawn(async move { fetch(&retriever, &site, &cid).await });
+        wait_for("the other server to be asked", || other.requests() == 1).await;
+        wait_for("the silent request to be dropped", || {
+            open_requests(&stopped) == 0
+        })
+        .await;
+
+        assert!(!fetching.is_finished(), "the block takes 3 seconds more");
+        let (fetched, source) = fetching.await.unwrap();
+        assert_eq!((fetched, source), (data, RetrievalSource::HttpProvider));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_late_session_request_that_is_sent_its_headers_after_all_goes_on_alone() {
+        let late = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let (retriever, routing, site) = session_on(&late, Duration::from_millis(300)).await;
+        routing.list(&[&other]);
+        let (data, cid) = block_in_pieces("late and then steady");
+        late.answer(
+            &cid,
+            Answer::AfterInPieces(
+                Duration::from_millis(1200),
+                data.clone(),
+                20,
+                Duration::from_millis(100),
+            ),
+        );
+        other.answer(&cid, Answer::Silence);
+
+        let fetching = tokio::spawn({
+            let (retriever, site) = (retriever.clone(), site.clone());
+            async move { fetch(&retriever, &site, &cid).await }
+        });
+        wait_for("the lookup to ask the other server", || {
+            open_requests(&other) == 1
+        })
+        .await;
+        wait_for("the lookup to be dropped", || open_requests(&other) == 0).await;
+
+        assert!(!fetching.is_finished(), "the block takes 2 seconds more");
+        let (fetched, source) = fetching.await.unwrap();
+        assert_eq!((fetched, source), (data, RetrievalSource::HttpProvider));
+        assert_eq!(late.requests(), 2, "its first block, and this one once");
+        let state = session_state(&retriever, &late.base).expect("still the site's server");
+        assert_eq!(state.misses_in_a_row, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_site_server_is_asked_once_more_when_the_lookup_that_took_over_brings_nothing() {
+        let provider = BlockProvider::spawn().await;
+        let forger = BlockProvider::spawn().await;
+        let (retriever, routing, site) = session_on(&provider, Duration::from_millis(300)).await;
+        routing.list(&[&forger]);
+        let (data, cid) = block_in_pieces("held back once");
+        provider.answer(
+            &cid,
+            Answer::AfterForTheFirstRequest(Duration::from_secs(30), data.clone()),
+        );
+        forger.answer(&cid, Answer::OtherBytes(b"not the block".to_vec()));
+
+        let (fetched, source) = fetch(&retriever, &site, &cid).await;
+
+        assert_eq!((fetched, source), (data, RetrievalSource::HttpProvider));
+        assert_eq!(
+            retriever.set_aside.standing(forger.base.as_str()),
+            Standing::Refused
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_provider_that_fails_once_rests_for_a_moment_and_not_for_minutes() {
+        let provider = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let (retriever, routing, site) = session_on(&provider, Duration::from_secs(30)).await;
+        routing.list(&[&other]);
+        let (data, cid) = held_by(&other, "refused for a moment");
+        provider.answer(&cid, Answer::Status(500));
+
+        let (fetched, _) = fetch(&retriever, &site, &cid).await;
+
+        assert_eq!(fetched, data);
+        assert!(matches!(
+            retriever.set_aside.standing(provider.base.as_str()),
+            Standing::Resting { until, .. } if until <= Instant::now() + Duration::from_secs(1)
+        ));
+        assert!(session_state(&retriever, &provider.base).is_none());
+
+        // The next block it serves puts it back.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        routing.list(&[&provider]);
+        let next = provider.serve(b"served a second later");
+        let elsewhere = keyed("site-b");
+        fetch(&retriever, &elsewhere, &next).await;
+        assert_eq!(
+            retriever.set_aside.standing(provider.base.as_str()),
+            Standing::Open
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_session_block_still_arriving_at_the_limit_says_nothing_against_the_server() {
+        let provider = BlockProvider::spawn().await;
+        let other = BlockProvider::spawn().await;
+        let (mut retriever, routing, site) = session_on(&provider, Duration::from_secs(30)).await;
+        retriever.http_provider_request_ceiling_override = Some(Duration::from_millis(600));
+        routing.list(&[&other]);
+        let (data, cid) = held_by(&other, "too large for the line");
+        provider.answer(&cid, Answer::Trickle(Duration::from_millis(50)));
+
+        let (fetched, _) = fetch(&retriever, &site, &cid).await;
+
+        assert_eq!(fetched, data);
+        assert_eq!(
+            retriever.set_aside.standing(provider.base.as_str()),
+            Standing::Open
+        );
+        let state = session_state(&retriever, &provider.base).expect("a miss, no more");
+        assert_eq!(state.misses_in_a_row, 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_server_being_asked_for_a_block_is_not_asked_again_by_another_request_for_it() {
+        let provider = BlockProvider::spawn().await;
+        let (retriever, _routing, site) = session_on(&provider, Duration::from_secs(30)).await;
+        let (data, cid) = block_in_pieces("asked for twice at once");
+        provider.answer(&cid, Answer::After(Duration::from_millis(500), data.clone()));
+        let before = provider.requests();
+
+        // Two that share nothing but the server, as a request made again beside a shared one.
+        let scoped = retriever.scoped(site);
+        let alone = || scoped.fetch_block_uncached_with_source(&cid, None, Instant::now());
+        let (first, second) = futures::future::join(alone(), alone()).await;
+
+        assert_eq!(first.unwrap().0.data(), data);
+        assert_eq!(second.unwrap().0.data(), data);
+        assert_eq!(provider.requests(), before + 1);
     }
 }

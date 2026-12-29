@@ -29,6 +29,11 @@ use std::time::{Duration, Instant};
 use thiserror::Error;
 use url::Url;
 
+// A swarm with names of its own (`build_named_dht_swarm`: the wasm node's, and the tests' walks)
+// dials through it. The native swarm builder keeps the library's own TCP transport and does not
+// draw on the budget.
+mod dht_sockets;
+
 pub const DEFAULT_DELEGATED_ROUTER: &str = "https://delegated-ipfs.dev/routing/v1";
 pub const DEFAULT_DHT_QUERY_TIMEOUT: Duration = Duration::from_secs(25);
 pub const DEFAULT_MAX_DHT_PROVIDERS: usize = 32;
@@ -58,11 +63,21 @@ const LOW_DIVERSITY_DELEGATED_MERGE_TIMEOUT: Duration = Duration::from_millis(75
 const EMPTY_DELEGATED_PROVIDER_RETRY_DELAY: Duration = Duration::from_millis(100);
 // A walk asks a hundred peers, most of which never answer, so it needs many dials at once and
 // must not hold on to the ones that did: a limit it reaches makes its later dials fail, and a walk
-// whose dials fail never reaches the peers nearest the key.
+// whose dials fail never reaches the peers nearest the key. A walk alone has these limits to
+// itself. Every walk of the process also takes the sockets of its TCP dials from one budget
+// (`DHT_SOCKETS`), so that walks running together leave room for the other sockets the node opens.
 const DHT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const DHT_IDLE_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 const DHT_MAX_PENDING_OUTGOING_CONNECTIONS: u32 = 32;
 const DHT_MAX_ESTABLISHED_CONNECTIONS: u32 = 64;
+/// The sockets all DHT walks of the process may hold together: two walks at their fullest, each
+/// with its pending dials and its established connections. What the host allows the node beyond
+/// that is left to everything else the node opens.
+const DHT_SOCKETS: usize = 192;
+/// How long a dial waits for a place in that budget before it fails, counted apart from the
+/// `DHT_CONNECTION_TIMEOUT` it then has: a dial that fails at once counts as a peer that failed the
+/// query, and a walk whose dials fail ends early with a false "not found".
+const DHT_SOCKET_WAIT: Duration = Duration::from_secs(5);
 const DHT_PARALLELISM: usize = 10;
 /// After the first server names a provider it can reach, the walk waits this long for more.
 const DHT_PROVIDER_GRACE: Duration = Duration::from_millis(250);
@@ -97,7 +112,7 @@ pub enum RoutingError {
     #[error("http: {0}")]
     Http(#[from] reqwest::Error),
     // reqwest has no WASI backend (see orivon-ipfs-namesys); wasi_http
-    // (orivon-ipfs-namesys/src/wasi_http.rs) replaces it here too. A
+    // (orivon-ipfs-namesys/src/wasi_http/) replaces it here too. A
     // delegated-endpoint error is still non-fatal to routing overall:
     // AutoRoutingClient falls back to the libp2p Kademlia DHT client, and
     // RoutingMode::LightDht skips delegated routing entirely.
@@ -658,7 +673,10 @@ impl DelegatedRoutingClient {
                 ),
             )
             .await
-            .map_err(|_| orivon_ipfs_namesys::wasi_http::WasiHttpError::Timeout)??;
+            .map_err(|_| orivon_ipfs_namesys::wasi_http::WasiHttpError::TooSlow)??;
+            if response.status == 404 {
+                return Ok(no_providers_response());
+            }
             if status_is_unanswered(response.status) {
                 return Err(RoutingError::Unanswered(response.status));
             }
@@ -715,11 +733,16 @@ impl DelegatedRoutingClient {
                 .get(url)
                 .header("accept", "application/x-ndjson, application/json")
                 .send()
-                .await?
-                .error_for_status()?;
+                .await?;
             let response_headers_elapsed_ms = started.elapsed().as_millis();
-            let response =
-                limited_response_providers(response, MAX_DELEGATED_ROUTING_RESPONSE_BYTES).await?;
+            if response.status() == reqwest::StatusCode::NOT_FOUND {
+                return Ok((no_providers_response(), response_headers_elapsed_ms));
+            }
+            let response = limited_response_providers(
+                response.error_for_status()?,
+                MAX_DELEGATED_ROUTING_RESPONSE_BYTES,
+            )
+            .await?;
             Ok((response, response_headers_elapsed_ms))
         }
         .await;
@@ -772,6 +795,40 @@ impl DelegatedRoutingClient {
     }
 }
 
+/// An endpoint's 404 is the Delegated Routing V1 answer "no records found": an answer that lists
+/// no provider, not a failure.
+fn no_providers_response() -> LimitedProviderResponse {
+    LimitedProviderResponse {
+        providers: Vec::new(),
+        stats: DelegatedResponseStats::default(),
+    }
+}
+
+/// Whether a delegated lookup failed on a connection that could not be made or broke before the
+/// service answered, which a new one may put right. A failure that carries a response (a status
+/// other than 404, a body that is not a provider list) is not one, nor is a service that was silent
+/// for as long as a lookup waits (`DELEGATED_ROUTING_SILENCE`). The wasi client reports a body that
+/// breaks as it reports a request that does, so there it counts as no response.
+fn delegated_connection_failed(err: &RoutingError) -> bool {
+    match err {
+        #[cfg(not(target_os = "wasi"))]
+        RoutingError::Http(err) => (err.is_request() || err.is_connect()) && !err.is_timeout(),
+        #[cfg(target_os = "wasi")]
+        RoutingError::Http(err) => {
+            use orivon_ipfs_namesys::wasi_http::WasiHttpError;
+            matches!(
+                err,
+                WasiHttpError::Dns { .. }
+                    | WasiHttpError::NoAddress(_)
+                    | WasiHttpError::Connect(_)
+                    | WasiHttpError::Tls(_)
+                    | WasiHttpError::Http(_)
+            )
+        }
+        _ => false,
+    }
+}
+
 fn delegated_lookup_cid(cid: &Cid) -> String {
     Cid::new_v1(cid.codec(), *cid.hash()).to_string()
 }
@@ -819,11 +876,12 @@ impl AutoRoutingClient {
     /// Asks the delegated routing service and the light DHT at the same time.
     /// The first answer naming a provider this build can dial is the result and
     /// the other lookup is dropped, though directories already asked are still
-    /// heard. Any other answer waits for the other one; when neither names one,
-    /// both are joined, and when both are empty or failed the result is what the
-    /// DHT reported, or the delegated failure when the DHT found nothing wrong
-    /// but the service did. A walk that ran out does not undo a service that
-    /// answered "none".
+    /// heard. Any other answer waits for the other one, and when neither names
+    /// one, both are joined. When neither names anybody the result is: an error
+    /// naming both when both failed; the delegated failure when only the service
+    /// failed (the DHT finding nobody does not make the lookup an empty one);
+    /// otherwise what the DHT reported. A walk that ran out does not undo a
+    /// service that answered "none".
     async fn lookup(&self, cid: &Cid, stats: Option<&RoutingStatsHandle>) -> Result<Lookup> {
         let transports = self.delegated.transports;
         let mut gathering = Gathering::start(&self.delegated, cid);
@@ -878,17 +936,11 @@ impl AutoRoutingClient {
             return Ok(gathering.lookup(held));
         }
         match (delegated_done, dht_done) {
-            (Some(delegated), Some(Err(RoutingError::WalkUnfinished)))
-                if !matches!(&delegated, Err(err) if err.unfinished()) =>
-            {
-                Ok(Vec::new())
-            }
+            (Some(Ok(_)), Some(Err(RoutingError::WalkUnfinished))) => Ok(Vec::new()),
             (Some(Err(delegated_err)), Some(Err(dht_err))) => Err(RoutingError::Dht(format!(
                 "delegated routing failed ({delegated_err}); light DHT failed ({dht_err})"
             ))),
-            (Some(Err(delegated_err)), Some(Ok(_))) if delegated_err.unfinished() => {
-                Err(delegated_err)
-            }
+            (Some(Err(delegated_err)), Some(Ok(_))) => Err(delegated_err),
             (_, Some(dht_result)) => dht_result,
             (Some(delegated_result), None) => delegated_result,
             (None, None) => Ok(Vec::new()),
@@ -929,7 +981,11 @@ impl AutoRoutingClient {
                 if let Some(stats) = stats {
                     stats.record_delegated_error();
                 }
-                Err(err)
+                if delegated_connection_failed(&err) {
+                    self.retry_unanswered_delegated_lookup(cid, stats).await
+                } else {
+                    Err(err)
+                }
             }
         }
     }
@@ -956,6 +1012,47 @@ impl AutoRoutingClient {
                 Err(err)
             }
         }
+    }
+
+    /// Asks again, at once, a lookup that failed with no response from the service: its answer
+    /// is the lookup's, and a second failure leaves the lookup failed.
+    async fn retry_unanswered_delegated_lookup(
+        &self,
+        cid: &Cid,
+        stats: Option<&RoutingStatsHandle>,
+    ) -> Result<Vec<Provider>> {
+        let started = Instant::now();
+        if let Some(stats) = stats {
+            stats.record_delegated_lookup();
+        }
+        let result = self.delegated.providers(cid).await;
+        match &result {
+            Ok(providers) => {
+                if let Some(stats) = stats {
+                    stats.record_delegated_result(providers.len());
+                }
+                tracing::info!(
+                    phase = "delegated_provider_unanswered_retry",
+                    cid = %cid,
+                    ok = true,
+                    provider_count = providers.len(),
+                    elapsed_ms = started.elapsed().as_millis()
+                );
+            }
+            Err(err) => {
+                if let Some(stats) = stats {
+                    stats.record_delegated_error();
+                }
+                tracing::info!(
+                    phase = "delegated_provider_unanswered_retry",
+                    cid = %cid,
+                    ok = false,
+                    error = %err,
+                    elapsed_ms = started.elapsed().as_millis()
+                );
+            }
+        }
+        result
     }
 
     async fn retry_empty_delegated_lookup(
@@ -1005,6 +1102,26 @@ impl AutoRoutingClient {
     }
 }
 
+/// What a provider walk is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Walk {
+    /// Fetching a block: ends soon after a provider that can be dialed is heard.
+    ForRetrieval,
+    /// Listing the providers: ends when the walk does, or when the time is up.
+    ForListing,
+}
+
+/// Who the DHT named as a provider of a CID, and how far the walk got.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderLookup {
+    /// Every provider heard, with the addresses it was announced with; a provider no address was
+    /// heard for is listed with none.
+    pub providers: Vec<Provider>,
+    /// The walk ran to its end by itself. False when it stopped at the time limit, at the number of
+    /// providers asked for, or on a failure: there may be more providers than are listed.
+    pub complete: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LightDhtClient {
     /// The peers every walk starts from, each with every address it is known at.
@@ -1022,6 +1139,8 @@ pub struct LightDhtClient {
     max_providers: usize,
     /// Shared by every clone.
     walks: walks::Walks,
+    /// The places for the sockets of every walk of the process.
+    sockets: Arc<dht_sockets::SocketBudget>,
 }
 
 impl Default for LightDhtClient {
@@ -1048,6 +1167,7 @@ impl LightDhtClient {
             begin_with: Arc::default(),
             max_providers: DEFAULT_MAX_DHT_PROVIDERS,
             walks: walks::Walks::default(),
+            sockets: dht_socket_budget(),
         };
         if cfg!(target_os = "wasi") {
             client.with_names(orivon_ipfs_dns::Resolver::default())
@@ -1107,20 +1227,73 @@ impl LightDhtClient {
         result
     }
 
-    /// One walk, to its end or until it is asked for its swarm.
-    async fn walk(&self, cid: &Cid, mut reins: walks::Reins) -> Result<Vec<Provider>> {
+    /// Who provides `cid`, asked within the query timeout in all, the time to set up the swarm
+    /// included. Unlike [`Self::providers`], which stops soon after a provider that can be dialed
+    /// is heard, this walks until the walk ends or four fifths of the time are up, so as to list the
+    /// providers there are, and asks for the addresses of those heard without one in the rest. It
+    /// lists a provider no address was found for, and a walk that found nothing before the time was
+    /// up is an empty, incomplete answer, not an error.
+    pub async fn lookup(&self, cid: &Cid) -> Result<ProviderLookup> {
+        let started = Instant::now();
+        // Its walk is nobody else's: it goes on past what another request would stop at.
+        let (_held, reins) = walks::Reins::own();
+        let result = self.walk_for(cid, Walk::ForListing, reins).await;
+        match &result {
+            Ok(lookup) => tracing::info!(
+                phase = "dht_provider_listing",
+                cid = %cid,
+                ok = true,
+                provider_count = lookup.providers.len(),
+                complete = lookup.complete,
+                timeout_ms = self.query_timeout.as_millis(),
+                elapsed_ms = started.elapsed().as_millis()
+            ),
+            Err(err) => tracing::info!(
+                phase = "dht_provider_listing",
+                cid = %cid,
+                ok = false,
+                error = %err,
+                timeout_ms = self.query_timeout.as_millis(),
+                elapsed_ms = started.elapsed().as_millis()
+            ),
+        }
+        result
+    }
+
+    /// One walk to fetch by, to its end or until it is asked for its swarm.
+    async fn walk(&self, cid: &Cid, reins: walks::Reins) -> Result<Vec<Provider>> {
+        self.walk_for(cid, Walk::ForRetrieval, reins)
+            .await
+            .map(|lookup| lookup.providers)
+    }
+
+    async fn walk_for(
+        &self,
+        cid: &Cid,
+        purpose: Walk,
+        mut reins: walks::Reins,
+    ) -> Result<ProviderLookup> {
         let started = Instant::now();
         let mut asking = self.bootstrapped_swarm().await?;
         let swarm_ready_ms = started.elapsed().as_millis();
+        let listing = purpose == Walk::ForListing;
+        // A listing has one budget for the whole of it, and keeps a fifth of what is left after the
+        // swarm is made for the addresses of the providers the walk heard without one. A
+        // retrieval's walk has the whole timeout once the swarm is ready.
+        let budget = if listing {
+            self.query_timeout.saturating_sub(started.elapsed()).mul_f32(0.8)
+        } else {
+            self.query_timeout
+        };
 
         let key = kad::RecordKey::new(&cid.hash().to_bytes());
         let mut query_id = asking.swarm.behaviour_mut().kad.get_providers(key.clone());
         let mut provider_ids = HashSet::new();
         let mut walk = WalkTally::default();
         let mut ended = "deadline";
-        let deadline = tokio::time::sleep(self.query_timeout);
+        let deadline = tokio::time::sleep(budget);
         tokio::pin!(deadline);
-        let grace = tokio::time::sleep(self.query_timeout);
+        let grace = tokio::time::sleep(budget);
         tokio::pin!(grace);
         let mut grace_armed = false;
 
@@ -1184,7 +1357,8 @@ impl LightDhtClient {
                             }
                             // A provider that can be dialed ends the walk soon: the rest of the
                             // closest peers hold the same records.
-                            if !grace_armed
+                            if !listing
+                                && !grace_armed
                                 && reachable_provider_count(&mut asking.swarm, &key, &provider_ids) > 0
                             {
                                 grace_armed = true;
@@ -1203,7 +1377,7 @@ impl LightDhtClient {
                             break;
                         }
                         QueryResult::GetProviders(Err(err)) => {
-                            if provider_ids.is_empty() {
+                            if provider_ids.is_empty() && !listing {
                                 walk.log(cid, "failed", started, swarm_ready_ms, 0, 0);
                                 return Err(RoutingError::Dht(err.to_string()));
                             }
@@ -1224,8 +1398,13 @@ impl LightDhtClient {
         let mut swarm = asking.swarm;
         let providers = providers_from_dht(&mut swarm, &key, provider_ids, self.max_providers)?;
         let without_addresses = providers.iter().filter(|p| p.addrs.is_empty()).count();
-        let providers =
-            resolve_missing_provider_addresses(&mut swarm, providers, self.query_timeout).await?;
+        let providers = if listing {
+            let left = self.query_timeout.saturating_sub(started.elapsed());
+            resolve_missing_provider_addresses(&mut swarm, providers, left, true).await?
+        } else {
+            resolve_missing_provider_addresses(&mut swarm, providers, self.query_timeout, false)
+                .await?
+        };
         walk.log(
             cid,
             ended,
@@ -1235,37 +1414,74 @@ impl LightDhtClient {
             without_addresses,
         );
         // Nobody answered, or time ran out, or no peer beyond those it started from could be
-        // reached: the walk has not shown there is nobody.
-        if providers.is_empty()
-            && (ended == "deadline" || walk.successes == 0 || stuck_at_the_start)
-        {
+        // reached: the walk has not shown there is nobody. A listing says that in `complete`.
+        let not_shown = providers.is_empty()
+            && (ended == "deadline" || walk.successes == 0 || stuck_at_the_start);
+        if not_shown && !listing {
             return Err(RoutingError::WalkUnfinished);
         }
-        Ok(providers)
+        Ok(ProviderLookup {
+            providers,
+            complete: ended == "finished" && !not_shown,
+        })
     }
 
+    /// Every record the walk finds, until the walk ends or the query's time is up.
     pub async fn records(&self, key: &[u8]) -> Result<Vec<Vec<u8>>> {
+        self.records_settled(key, |_| false, Duration::ZERO).await
+    }
+
+    /// As `records`, but ends `grace` after the first record `is_valid` accepts, with every record
+    /// found by then: the closest peers hold the record, and the walk goes on after the first of them
+    /// has answered to ask the rest, which a caller that needs one good record does not wait for.
+    /// Another record that arrives within the grace is returned too, so the caller can choose the
+    /// highest. A lookup that finds no record the caller accepts runs to the end of the walk, as
+    /// `records` does.
+    pub async fn records_settled(
+        &self,
+        key: &[u8],
+        is_valid: impl Fn(&[u8]) -> bool,
+        grace: Duration,
+    ) -> Result<Vec<Vec<u8>>> {
         let mut asking = self.bootstrapped_swarm().await?;
         let key = kad::RecordKey::new(&key.to_vec());
         let mut query_id = asking.swarm.behaviour_mut().kad.get_record(key.clone());
         let deadline = tokio::time::sleep(self.query_timeout);
         tokio::pin!(deadline);
-        let mut records = Vec::new();
+        let started = Instant::now();
+        let mut settling = Settling::new(is_valid, grace);
+        // Whether a peer was reached that is not one every lookup starts from.
+        let mut under_way = false;
+        // The grace's end while none is running: `select!` builds the branch's future even when its guard is off.
+        let idle = tokio::time::Instant::now() + self.query_timeout;
 
         loop {
             tokio::select! {
                 _ = &mut deadline => {
-                    if records.is_empty() {
+                    if settling.records.is_empty() {
                         return Err(RoutingError::Dht("DHT record lookup timed out".into()));
                     }
                     break;
                 }
+                _ = tokio::time::sleep_until(settling.settle_at.unwrap_or(idle)), if settling.settle_at.is_some() => {
+                    tracing::info!(
+                        phase = "ipns_get_settled",
+                        ms = started.elapsed().as_millis() as u64,
+                        records = settling.records.len(),
+                        "the lookup ended a moment after the first valid record"
+                    );
+                    break;
+                }
                 event = asking.next(self) => {
                     let Some(event) = event? else {
+                        under_way = false;
                         query_id = asking.swarm.behaviour_mut().kad.get_record(key.clone());
                         continue;
                     };
-                    let Some(kad::Event::OutboundQueryProgressed { id, result, .. }) = dht_event(event) else {
+                    if let SwarmEvent::ConnectionEstablished { peer_id, .. } = &event {
+                        under_way |= !self.starts_from(peer_id);
+                    }
+                    let Some(kad::Event::OutboundQueryProgressed { id, result, stats, .. }) = dht_event(event) else {
                         continue;
                     };
                     if id != query_id {
@@ -1273,24 +1489,38 @@ impl LightDhtClient {
                     }
                     match result {
                         QueryResult::GetRecord(Ok(GetRecordOk::FoundRecord(record))) => {
-                            records.push(record.record.value);
-                        }
-                        QueryResult::GetRecord(
-                            Ok(GetRecordOk::FinishedWithNoAdditionalRecord { .. })
-                            | Err(GetRecordError::NotFound { .. }),
-                        ) => {
-                            if records.is_empty() && asking.nobody_found(self) {
-                                query_id = asking.swarm.behaviour_mut().kad.get_record(key.clone());
-                                continue;
+                            if settling.found(record.record.value) {
+                                tracing::info!(
+                                    phase = "ipns_get_first_valid",
+                                    ms = started.elapsed().as_millis() as u64,
+                                    "the first valid record arrived"
+                                );
                             }
+                        }
+                        QueryResult::GetRecord(Ok(GetRecordOk::FinishedWithNoAdditionalRecord { .. })) => {
                             break;
                         }
                         QueryResult::GetRecord(Err(GetRecordError::QuorumFailed { records: found_records, .. })) => {
-                            records.extend(found_records.into_iter().map(|record| record.record.value));
+                            settling.records.extend(found_records.into_iter().map(|record| record.record.value));
+                            break;
+                        }
+                        QueryResult::GetRecord(Err(GetRecordError::NotFound { closest_peers, .. })) => {
+                            if settling.records.is_empty() {
+                                if asking.nobody_found(self) {
+                                    query_id = asking.swarm.behaviour_mut().kad.get_record(key.clone());
+                                    continue;
+                                }
+                                // `closest_peers` are the peers that answered the query. A query no peer
+                                // answered, or none beyond those every lookup starts from while others
+                                // could not be reached, did not look: that is not "nobody holds a record".
+                                if closest_peers.is_empty() || (stats.num_failures() > 0 && !under_way) {
+                                    return Err(RoutingError::Dht("no DHT peer answered the record lookup".into()));
+                                }
+                            }
                             break;
                         }
                         QueryResult::GetRecord(Err(err)) => {
-                            if records.is_empty() {
+                            if settling.records.is_empty() {
                                 return Err(RoutingError::Dht(err.to_string()));
                             }
                             break;
@@ -1301,7 +1531,7 @@ impl LightDhtClient {
             }
         }
 
-        Ok(records)
+        Ok(settling.records)
     }
 
     /// A swarm with starting peers dialled: that of a walk nobody waits for and that got no
@@ -1327,7 +1557,9 @@ impl LightDhtClient {
 
     async fn new_swarm(&self) -> Result<walks::Swarm> {
         match &self.names {
-            Some(names) => build_named_dht_swarm(self.query_timeout, names.clone()),
+            Some(names) => {
+                build_named_dht_swarm(self.query_timeout, names.clone(), self.sockets.clone())
+            }
             #[cfg(not(target_os = "wasi"))]
             None => build_dht_swarm(self.query_timeout).await,
             #[cfg(target_os = "wasi")]
@@ -1394,6 +1626,36 @@ fn starting_peers(bootstrap_peers: &[String]) -> Vec<(PeerId, Vec<Multiaddr>)> {
     starting
 }
 
+/// The records a lookup has found, and when it may stop: a grace after the first the caller accepts.
+struct Settling<F> {
+    is_valid: F,
+    grace: Duration,
+    records: Vec<Vec<u8>>,
+    settle_at: Option<tokio::time::Instant>,
+}
+
+impl<F: Fn(&[u8]) -> bool> Settling<F> {
+    fn new(is_valid: F, grace: Duration) -> Self {
+        Self {
+            is_valid,
+            grace,
+            records: Vec::new(),
+            settle_at: None,
+        }
+    }
+
+    /// Keeps a record the walk found. True when it is the first the caller accepts, which starts the
+    /// grace (when the caller accepts none, `is_valid` is never true and the walk is not cut short).
+    fn found(&mut self, value: Vec<u8>) -> bool {
+        let first = self.settle_at.is_none() && (self.is_valid)(&value);
+        if first {
+            self.settle_at = Some(tokio::time::Instant::now() + self.grace);
+        }
+        self.records.push(value);
+        first
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct DhtIpnsResolver {
     dht: LightDhtClient,
@@ -1415,26 +1677,40 @@ impl DhtIpnsResolver {
 impl IpnsResolver for DhtIpnsResolver {
     async fn resolve_ipns(&self, name: &str) -> orivon_ipfs_namesys::Result<IpnsRecord> {
         let key = ipns_dht_record_key(name)?;
-        let records =
-            self.dht.records(&key).await.map_err(|err| {
-                NamesysError::NotFound(format!("DHT IPNS record for {name}: {err}"))
+        // An `Ok` answer is a lookup that finished against peers, so an empty one is `NotFound`; a
+        // lookup that timed out, reached nobody or had no bootstrap peers did not look.
+        // It ends a moment after the first record that verifies: the closest peers hold the record
+        // and the walk's tail, which asks the rest, can take most of the lookup's time.
+        let records = self
+            .dht
+            .records_settled(
+                &key,
+                |value| verify_ipns_record(name, value).is_ok(),
+                orivon_ipfs_namesys::IPNS_SETTLE_GRACE,
+            )
+            .await
+            .map_err(|err| {
+                NamesysError::LookupIncomplete(format!("DHT IPNS record for {name}: {err}"))
             })?;
 
-        let mut best = None;
-        for record in records {
-            let Ok(record) = verify_ipns_record(name, &record) else {
-                continue;
-            };
-            if best
-                .as_ref()
-                .is_none_or(|best: &IpnsRecord| record.sequence > best.sequence)
-            {
-                best = Some(record);
-            }
-        }
-
-        best.ok_or_else(|| NamesysError::NotFound(name.to_string()))
+        highest_valid(name, records).ok_or_else(|| NamesysError::NotFound(name.to_string()))
     }
+}
+
+/// The record of `name` with the highest sequence among those a lookup collected, whichever came
+/// first: a record that does not verify (another name, a bad signature, ended) is not one. Of equal
+/// sequences the first to arrive stays.
+fn highest_valid(name: &str, records: Vec<Vec<u8>>) -> Option<IpnsRecord> {
+    let mut best: Option<IpnsRecord> = None;
+    for record in records {
+        let Ok(record) = verify_ipns_record(name, &record) else {
+            continue;
+        };
+        if best.as_ref().is_none_or(|best| record.sequence > best.sequence) {
+            best = Some(record);
+        }
+    }
+    best
 }
 
 fn bitswap_provider_diversity(providers: &[Provider]) -> usize {
@@ -1938,6 +2214,7 @@ async fn build_dht_swarm(query_timeout: Duration) -> Result<libp2p::Swarm<DhtBeh
 fn build_named_dht_swarm(
     query_timeout: Duration,
     names: orivon_ipfs_dns::Resolver,
+    sockets: Arc<dht_sockets::SocketBudget>,
 ) -> Result<libp2p::Swarm<DhtBehaviour>> {
     use libp2p::core::muxing::StreamMuxerBox;
     use libp2p::core::transport::timeout::TransportTimeout;
@@ -1951,14 +2228,19 @@ fn build_named_dht_swarm(
 
     let noise_cfg =
         noise::Config::new(&keypair).map_err(|err| RoutingError::Dht(err.to_string()))?;
-    let tcp_transport = tcp::tokio::Transport::new(tcp::Config::default())
-        .upgrade(Version::V1Lazy)
-        .authenticate(noise_cfg)
-        .multiplex(yamux::Config::default())
-        .map(|(peer, muxer), _| (peer, StreamMuxerBox::new(muxer)));
     let limit = tuning.connection_timeout;
-    let tcp_transport = TransportTimeout::new(tcp_transport, limit);
-    let transport = orivon_ipfs_dns::Transport::new(tcp_transport, names).within(limit);
+    // TCP, noise and yamux, each dial holding a place of the budget every walk shares. It has
+    // `limit` from the moment it holds one, so the wait for a place is not taken off it, nor off
+    // the time of an address with a name.
+    let tcp_transport = dht_sockets::DhtSocketTransport::new(
+        noise_cfg,
+        yamux::Config::default(),
+        sockets,
+        tuning.socket_wait,
+        limit,
+    );
+    let transport =
+        orivon_ipfs_dns::Transport::new(tcp_transport, names).within(limit + tuning.socket_wait);
     // The same noise and yamux upgrades over a circuit; the relay transport is tried first and
     // passes every address that is not a circuit address on to the TCP one.
     let (relay_transport, relay_client) = libp2p::relay::client::new(local_peer_id);
@@ -1998,9 +2280,13 @@ fn dht_behaviour(
     let mut config = kad::Config::new(kad::PROTOCOL_NAME);
     config.set_query_timeout(query_timeout);
     config.set_periodic_bootstrap_interval(None);
+    // go-libp2p peers send a closer-peers list longer than the library's 16 KiB packet limit.
+    config.set_max_packet_size(orivon_ipfs_core::DHT_MAX_MESSAGE_BYTES);
     config.set_parallelism(
         std::num::NonZeroUsize::new(tuning.parallelism).unwrap_or(std::num::NonZeroUsize::MIN),
     );
+    // A peer that is connected but silent costs a walk as much as one that cannot be dialled.
+    config.set_peer_timeout(tuning.connection_timeout);
     let mut behaviour = kad::Behaviour::with_config(peer_id, store, config);
     behaviour.set_mode(Some(kad::Mode::Client));
     DhtBehaviour {
@@ -2073,6 +2359,10 @@ struct DhtTuning {
     idle_timeout: Duration,
     pending_outgoing: u32,
     established: u32,
+    /// The size of the budget of sockets all walks share, read when the budget is made.
+    sockets: usize,
+    /// How long a dial waits for a place in that budget.
+    socket_wait: Duration,
 }
 
 impl Default for DhtTuning {
@@ -2083,6 +2373,8 @@ impl Default for DhtTuning {
             idle_timeout: DHT_IDLE_CONNECTION_TIMEOUT,
             pending_outgoing: DHT_MAX_PENDING_OUTGOING_CONNECTIONS,
             established: DHT_MAX_ESTABLISHED_CONNECTIONS,
+            sockets: DHT_SOCKETS,
+            socket_wait: DHT_SOCKET_WAIT,
         }
     }
 }
@@ -2110,8 +2402,25 @@ impl DhtTuning {
         if let Some(n) = number("ORIVON_IPFS_DHT_CONNECTIONS") {
             tuning.established = n.clamp(1, 256) as u32;
         }
+        if let Some(n) = number("ORIVON_IPFS_DHT_SOCKETS") {
+            tuning.sockets = n.clamp(1, 1024) as usize;
+        }
+        if let Some(ms) = number("ORIVON_IPFS_DHT_SOCKET_WAIT_MS") {
+            tuning.socket_wait = Duration::from_millis(ms.clamp(0, 60_000));
+        }
         tuning
     }
+}
+
+/// The one budget of sockets every DHT walk of the process draws from, made the first time a walk
+/// needs it with the size `ORIVON_IPFS_DHT_SOCKETS` gives (`DHT_SOCKETS` without it).
+fn dht_socket_budget() -> Arc<dht_sockets::SocketBudget> {
+    static BUDGET: std::sync::OnceLock<Arc<dht_sockets::SocketBudget>> = std::sync::OnceLock::new();
+    Arc::clone(BUDGET.get_or_init(|| {
+        Arc::new(dht_sockets::SocketBudget::new(
+            DhtTuning::from_env().sockets,
+        ))
+    }))
 }
 
 /// What happened on the wire during one provider walk, logged once when it ends.
@@ -2190,10 +2499,13 @@ fn dht_event(event: SwarmEvent<DhtBehaviourEvent>) -> Option<kad::Event> {
     }
 }
 
+/// Looks up the addresses of the providers that have none. A provider none was found for is
+/// dropped, unless `keep_unaddressed`: a retrieval can only use one it can dial.
 async fn resolve_missing_provider_addresses(
     swarm: &mut libp2p::Swarm<DhtBehaviour>,
     mut providers: Vec<Provider>,
     query_timeout: Duration,
+    keep_unaddressed: bool,
 ) -> Result<Vec<Provider>> {
     let mut pending = Vec::new();
     for (index, provider) in providers.iter().enumerate() {
@@ -2208,7 +2520,9 @@ async fn resolve_missing_provider_addresses(
     }
 
     if pending.is_empty() {
-        providers.retain(|provider| !provider.addrs.is_empty());
+        if !keep_unaddressed {
+            providers.retain(|provider| !provider.addrs.is_empty());
+        }
         return Ok(providers);
     }
 
@@ -2250,7 +2564,9 @@ async fn resolve_missing_provider_addresses(
         }
     }
 
-    providers.retain(|provider| !provider.addrs.is_empty());
+    if !keep_unaddressed {
+        providers.retain(|provider| !provider.addrs.is_empty());
+    }
     Ok(providers)
 }
 
@@ -2353,6 +2669,27 @@ mod tests {
     const TEST_IPNS_VALIDITY: &str = "2126-01-01T00:00:00.000000000Z";
     const IPNS_SIGNATURE_PREFIX: &[u8] = b"ipns-signature:";
     const LIBP2P_KEY_CODEC: u64 = 0x72;
+
+    #[tokio::test]
+    async fn a_lookup_ends_a_grace_after_the_first_record_it_accepts_and_keeps_what_came_before_and_within() {
+        let mut settling = Settling::new(|value: &[u8]| value.starts_with(b"good"), Duration::from_millis(1_500));
+        assert!(!settling.found(b"bad-1".to_vec()), "a record the caller does not accept starts nothing");
+        assert!(settling.settle_at.is_none());
+        assert!(settling.found(b"good-1".to_vec()), "the first accepted record starts the grace");
+        let at = settling.settle_at.expect("the grace is running");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!settling.found(b"good-2".to_vec()), "a second accepted record is not the first");
+        assert_eq!(settling.settle_at, Some(at), "and does not move the end of the grace");
+        assert_eq!(settling.records.len(), 3, "every record found is kept, for the caller to choose the highest");
+        assert!(at > tokio::time::Instant::now(), "the grace has not ended yet");
+    }
+
+    #[test]
+    fn a_lookup_that_accepts_no_record_is_never_cut_short() {
+        let mut settling = Settling::new(|_: &[u8]| false, Duration::ZERO);
+        settling.found(b"anything".to_vec());
+        assert!(settling.settle_at.is_none(), "`records` is this with nothing accepted: the walk runs to its end");
+    }
 
     #[test]
     fn no_default_bootstrap_peer_is_known_by_a_dnsaddr_name_alone() {
@@ -2610,6 +2947,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delegated_endpoint_that_answers_404_has_no_records_and_that_is_an_empty_answer() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (endpoint, task, _requests) =
+            spawn_scripted_delegated_service(vec![Reply::Status(404, "")]).await;
+
+        let result = DelegatedRoutingClient::new(endpoint).providers(&cid).await;
+
+        assert!(
+            matches!(&result, Ok(providers) if providers.is_empty()),
+            "a 404 is the service saying it knows no provider: {result:?}"
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn two_delegated_endpoints_one_empty_and_one_failed_give_the_failure() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (empty_endpoint, empty_task) = spawn_delegated_response(NO_PROVIDER).await;
+        let refused_endpoint = refused_delegated_endpoint().await;
+
+        let result = DelegatedRoutingClient::with_endpoints([empty_endpoint, refused_endpoint])
+            .providers(&cid)
+            .await;
+
+        assert!(
+            matches!(&result, Err(RoutingError::Http(_))),
+            "an empty answer does not hide the endpoint that failed: {result:?}"
+        );
+        empty_task.abort();
+        let _ = empty_task.await;
+    }
+
+    #[tokio::test]
+    async fn two_delegated_endpoints_that_both_answered_empty_give_an_empty_answer() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (empty_endpoint, empty_task) = spawn_delegated_response(NO_PROVIDER).await;
+        let (not_found_endpoint, not_found_task, _requests) =
+            spawn_scripted_delegated_service(vec![Reply::Status(404, "")]).await;
+
+        let result =
+            DelegatedRoutingClient::with_endpoints([empty_endpoint, not_found_endpoint])
+                .providers(&cid)
+                .await;
+
+        assert!(
+            matches!(&result, Ok(providers) if providers.is_empty()),
+            "every endpoint answered and none listed a provider: {result:?}"
+        );
+        empty_task.abort();
+        let _ = empty_task.await;
+        not_found_task.abort();
+        let _ = not_found_task.await;
+    }
+
+    #[tokio::test]
+    async fn two_delegated_endpoints_one_failed_and_one_listing_a_provider_give_the_provider() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let refused_endpoint = refused_delegated_endpoint().await;
+        let (good_endpoint, good_task) = spawn_delegated_response(ONE_PROVIDER).await;
+
+        let providers = DelegatedRoutingClient::with_endpoints([refused_endpoint, good_endpoint])
+            .providers(&cid)
+            .await
+            .unwrap();
+
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id.as_deref(), Some("peer"));
+        good_task.abort();
+        let _ = good_task.await;
+    }
+
+    #[tokio::test]
     async fn observed_delegated_routing_records_provider_lookup_stats() {
         let cid = "bafybeiaql2jo3fu5b7c4lmpoi5drh5sam7yt652shwdgwbky4o7uw33u2u"
             .parse::<Cid>()
@@ -2730,6 +3140,61 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_names_the_provider_the_dht_found_with_its_addresses_and_says_the_walk_ended() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (dht_peer, dht_addr, dht_task) = spawn_local_dht_provider(cid).await;
+        let dht = LightDhtClient::new(vec![format!("{dht_addr}/p2p/{dht_peer}")])
+            .with_query_timeout(Duration::from_secs(10))
+            .with_max_providers(8);
+
+        let lookup = dht.lookup(&cid).await.unwrap();
+
+        assert_eq!(lookup.providers.len(), 1, "{lookup:?}");
+        assert_eq!(lookup.providers[0].id.as_deref(), Some(dht_peer.to_string().as_str()));
+        assert!(
+            lookup.providers[0]
+                .addrs
+                .iter()
+                .any(|addr| addr.starts_with("/ip4/127.0.0.1/tcp/")),
+            "{lookup:?}"
+        );
+        assert!(lookup.complete, "one server answered and had no closer peer to ask");
+        dht_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_stopped_by_the_number_asked_for_is_not_complete() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (dht_peer, dht_addr, dht_task) = spawn_local_dht_provider(cid).await;
+        let dht = LightDhtClient::new(vec![format!("{dht_addr}/p2p/{dht_peer}")])
+            .with_query_timeout(Duration::from_secs(10))
+            .with_max_providers(1);
+
+        let lookup = dht.lookup(&cid).await.unwrap();
+
+        assert_eq!(lookup.providers.len(), 1);
+        assert!(!lookup.complete, "there may be more than the one asked for");
+        dht_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_listing_that_finds_nothing_before_the_time_is_up_is_empty_and_incomplete_not_an_error() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let dht = unreachable_dht().with_query_timeout(Duration::from_secs(1));
+
+        let started = std::time::Instant::now();
+        let lookup = dht.lookup(&cid).await.unwrap();
+
+        assert!(lookup.providers.is_empty());
+        assert!(!lookup.complete);
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the time asked for bounds the whole listing, took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn auto_routing_an_empty_delegated_answer_waits_for_the_dht() {
         let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
         let (dht_peer, dht_addr, dht_task) = spawn_local_dht_provider(cid).await;
@@ -2770,7 +3235,11 @@ mod tests {
 
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].id.as_deref(), Some(dht_peer_string.as_str()));
-        assert_eq!(stats.snapshot().delegated_provider_errors, 1);
+        assert_eq!(
+            stats.snapshot().delegated_provider_errors,
+            2,
+            "a refused connection is asked once more, and each ask that failed counts"
+        );
         dht_task.abort();
     }
 
@@ -2790,7 +3259,8 @@ mod tests {
         assert!(message.contains("delegated routing failed"), "{message}");
         assert!(message.contains("light DHT failed"), "{message}");
         let snapshot = stats.snapshot();
-        assert_eq!(snapshot.delegated_provider_errors, 1);
+        assert_eq!(snapshot.delegated_provider_lookups, 2);
+        assert_eq!(snapshot.delegated_provider_errors, 2);
         assert_eq!(snapshot.dht_provider_errors, 1);
     }
 
@@ -2817,6 +3287,161 @@ mod tests {
         );
         delegated_task.abort();
         dht_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_routing_a_failed_delegated_service_and_a_dht_that_found_nothing_give_the_delegated_failure(
+    ) {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (dht_peer, dht_addr, dht_task) = spawn_local_dht_server().await;
+        let dht = LightDhtClient::new(vec![format!("{dht_addr}/p2p/{dht_peer}")])
+            .with_query_timeout(Duration::from_secs(5))
+            .with_max_providers(1);
+        let client = AutoRoutingClient::new(
+            DelegatedRoutingClient::new(refused_delegated_endpoint().await),
+            dht,
+        );
+
+        let result = client.providers(&cid).await;
+
+        assert!(
+            matches!(&result, Err(RoutingError::Http(_))),
+            "a lookup that failed is not a lookup that found nobody: {result:?}"
+        );
+        dht_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_routing_a_404_from_the_delegated_service_and_a_dht_that_found_nothing_are_no_provider() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (dht_peer, dht_addr, dht_task) = spawn_local_dht_server().await;
+        let dht = LightDhtClient::new(vec![format!("{dht_addr}/p2p/{dht_peer}")])
+            .with_query_timeout(Duration::from_secs(5))
+            .with_max_providers(1);
+        let (endpoint, delegated_task, _requests) = spawn_scripted_delegated_service(vec![
+            Reply::Status(404, ""),
+            Reply::Status(404, ""),
+        ])
+        .await;
+        let client = AutoRoutingClient::new(DelegatedRoutingClient::new(endpoint), dht);
+
+        let result = client.providers(&cid).await;
+
+        assert!(
+            matches!(&result, Ok(providers) if providers.is_empty()),
+            "both lookups answered and neither knows a provider: {result:?}"
+        );
+        delegated_task.abort();
+        dht_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn auto_routing_an_empty_delegated_answer_and_a_failed_dht_give_the_dht_failure() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (endpoint, delegated_task, _requests) =
+            spawn_sequence_delegated_responses(vec![NO_PROVIDER, NO_PROVIDER]).await;
+        let client = AutoRoutingClient::new(
+            DelegatedRoutingClient::new(endpoint),
+            LightDhtClient::new(Vec::new()).with_query_timeout(Duration::from_millis(1)),
+        );
+
+        let result = client.providers(&cid).await;
+
+        assert!(
+            matches!(&result, Err(RoutingError::Dht(_))),
+            "the DHT failed and the service answered none: {result:?}"
+        );
+        delegated_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delegated_lookup_whose_connection_broke_is_asked_once_more_and_returns_what_the_second_ask_lists(
+    ) {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (endpoint, task, requests) = spawn_scripted_delegated_service(vec![
+            Reply::Hangup,
+            Reply::Status(200, ONE_PROVIDER),
+        ])
+        .await;
+        let stats = RoutingStatsHandle::default();
+        let client = AutoRoutingClient::new(
+            DelegatedRoutingClient::new(endpoint),
+            LightDhtClient::new(Vec::new()),
+        );
+
+        let mut asked = Gathering::start(&client.delegated, &cid);
+        let providers = client
+            .delegated_lookup(&cid, &mut asked, Some(&stats))
+            .await
+            .unwrap();
+
+        assert_eq!(providers.len(), 1);
+        assert_eq!(providers[0].id.as_deref(), Some("peer"));
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.delegated_provider_lookups, 2);
+        assert_eq!(snapshot.delegated_provider_errors, 1);
+        assert_eq!(snapshot.delegated_provider_results, 1);
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delegated_lookup_that_twice_gets_no_response_stays_a_failure_and_is_never_empty() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (endpoint, task, requests) =
+            spawn_scripted_delegated_service(vec![Reply::Hangup, Reply::Hangup]).await;
+        let stats = RoutingStatsHandle::default();
+        let client = AutoRoutingClient::new(
+            DelegatedRoutingClient::new(endpoint),
+            LightDhtClient::new(Vec::new()),
+        );
+
+        let mut asked = Gathering::start(&client.delegated, &cid);
+        let result = client
+            .delegated_lookup(&cid, &mut asked, Some(&stats))
+            .await;
+
+        assert!(matches!(&result, Err(RoutingError::Http(_))), "{result:?}");
+        assert_eq!(requests.load(Ordering::Relaxed), 2);
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.delegated_provider_lookups, 2);
+        assert_eq!(snapshot.delegated_provider_errors, 2);
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_delegated_lookup_that_failed_with_a_status_is_asked_once_only() {
+        let cid = AUTO_TEST_CID.parse::<Cid>().unwrap();
+        let (endpoint, task, requests) = spawn_scripted_delegated_service(vec![
+            Reply::Status(500, "boom"),
+            Reply::Status(200, ONE_PROVIDER),
+        ])
+        .await;
+        let stats = RoutingStatsHandle::default();
+        let client = AutoRoutingClient::new(
+            DelegatedRoutingClient::new(endpoint),
+            LightDhtClient::new(Vec::new()),
+        );
+
+        let mut asked = Gathering::start(&client.delegated, &cid);
+        let result = client
+            .delegated_lookup(&cid, &mut asked, Some(&stats))
+            .await;
+
+        assert!(result.is_err(), "a 500 is a failure: {result:?}");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(
+            requests.load(Ordering::Relaxed),
+            1,
+            "a service that answered is not asked again"
+        );
+        let snapshot = stats.snapshot();
+        assert_eq!(snapshot.delegated_provider_lookups, 1);
+        assert_eq!(snapshot.delegated_provider_errors, 1);
+        task.abort();
+        let _ = task.await;
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -3392,6 +4017,61 @@ mod tests {
         (format!("http://{addr}/routing/v1"), task, request_count)
     }
 
+    /// What a scripted delegated service does with one connection.
+    enum Reply {
+        Status(u16, &'static str),
+        /// Reads the request and closes the connection without a word.
+        Hangup,
+    }
+
+    /// A delegated service that follows `script` one connection at a time and hangs up on every
+    /// connection after it. The count is the number of connections it was asked on.
+    async fn spawn_scripted_delegated_service(
+        script: Vec<Reply>,
+    ) -> (
+        String,
+        tokio::task::JoinHandle<()>,
+        Arc<std::sync::atomic::AtomicU64>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let request_count = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let task_request_count = request_count.clone();
+        let mut script = script.into_iter();
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                task_request_count.fetch_add(1, Ordering::Relaxed);
+                let reply = script.next().unwrap_or(Reply::Hangup);
+                let mut request = vec![0u8; 4096];
+                let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut request).await;
+                if let Reply::Status(status, body) = reply {
+                    let response = format!(
+                        "HTTP/1.1 {status} Scripted\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ =
+                        tokio::io::AsyncWriteExt::write_all(&mut stream, response.as_bytes()).await;
+                }
+            }
+        });
+        (format!("http://{addr}/routing/v1"), task, request_count)
+    }
+
+    /// An endpoint nothing listens on: a connection to it is refused at once.
+    async fn refused_delegated_endpoint() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}/routing/v1")
+    }
+
+    const ONE_PROVIDER: &str =
+        r#"{"Providers":[{"ID":"peer","Addrs":["/dns4/example.com/tcp/443/tls/http"]}]}"#;
+    const NO_PROVIDER: &str = r#"{"Providers":[]}"#;
+
     #[test]
     fn parses_dht_bootstrap_multiaddr() {
         let (peer, addr) = parse_p2p_multiaddr(
@@ -3428,6 +4108,58 @@ mod tests {
         assert_eq!(tuned.established, 256);
         assert_eq!(tuned.connection_timeout, Duration::from_millis(500));
         assert_eq!(tuned.pending_outgoing, DHT_MAX_PENDING_OUTGOING_CONNECTIONS);
+    }
+
+    #[test]
+    fn dht_socket_numbers_are_read_within_bounds_and_the_rest_is_ignored() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_string())
+            }
+        };
+        let default = DhtTuning::from_vars(vars(&[]));
+        assert_eq!(default.sockets, DHT_SOCKETS);
+        assert_eq!(default.sockets, 192);
+        assert_eq!(default.socket_wait, DHT_SOCKET_WAIT);
+        assert_eq!(default.socket_wait, Duration::from_secs(5));
+
+        let tuned = DhtTuning::from_vars(vars(&[
+            ("ORIVON_IPFS_DHT_SOCKETS", " 96 "),
+            ("ORIVON_IPFS_DHT_SOCKET_WAIT_MS", "250"),
+        ]));
+        assert_eq!(tuned.sockets, 96);
+        assert_eq!(tuned.socket_wait, Duration::from_millis(250));
+
+        let above = DhtTuning::from_vars(vars(&[
+            ("ORIVON_IPFS_DHT_SOCKETS", "99999"),
+            ("ORIVON_IPFS_DHT_SOCKET_WAIT_MS", "9999999"),
+        ]));
+        assert_eq!(above.sockets, 1024);
+        assert_eq!(above.socket_wait, Duration::from_millis(60_000));
+
+        let below = DhtTuning::from_vars(vars(&[
+            ("ORIVON_IPFS_DHT_SOCKETS", "0"),
+            ("ORIVON_IPFS_DHT_SOCKET_WAIT_MS", "0"),
+        ]));
+        assert_eq!(
+            below.sockets, 1,
+            "a budget of no place would refuse every dial"
+        );
+        assert_eq!(
+            below.socket_wait,
+            Duration::ZERO,
+            "no wait is a setting, not a default"
+        );
+
+        let not_numbers = DhtTuning::from_vars(vars(&[
+            ("ORIVON_IPFS_DHT_SOCKETS", "many"),
+            ("ORIVON_IPFS_DHT_SOCKET_WAIT_MS", "-5"),
+        ]));
+        assert_eq!(not_numbers.sockets, DHT_SOCKETS);
+        assert_eq!(not_numbers.socket_wait, DHT_SOCKET_WAIT);
     }
 
     #[test]
@@ -3547,6 +4279,93 @@ mod tests {
         swarm_task.abort();
     }
 
+    /// go-libp2p peers answer with up to 4 MiB: a record found among twenty closer peers with many
+    /// addresses each is a message of about 29 KB, and the walk reads it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dht_ipns_resolver_reads_a_record_from_a_peer_whose_answer_is_over_16_kib() {
+        let value = "/ipfs/bafkqaddwgevxmmraojswg33smq";
+        let (name, record) = signed_ipns_record(value);
+        let (peer_id, addr, swarm_task) = spawn_local_dht_record_among_a_crowd(&name, record).await;
+        let resolver = DhtIpnsResolver::new(
+            LightDhtClient::new(vec![format!("{addr}/p2p/{peer_id}")])
+                .with_query_timeout(Duration::from_secs(8)),
+        );
+
+        let resolved = resolver.resolve_ipns(&name).await.unwrap();
+
+        assert_eq!(resolved.value, value);
+        swarm_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dht_ipns_resolver_says_not_found_when_the_peers_it_asked_hold_no_record() {
+        let (held, record) = signed_ipns_record("/ipfs/bafkqaddwgevxmmraojswg33smq");
+        let (asked, _) = signed_ipns_record("/ipfs/bafkqaddwgevxmmraojswg33smq");
+        let (peer_id, addr, swarm_task) = spawn_local_dht_record(&held, record).await;
+        let resolver = DhtIpnsResolver::new(
+            LightDhtClient::new(vec![format!("{addr}/p2p/{peer_id}")])
+                .with_query_timeout(Duration::from_secs(5)),
+        );
+
+        let err = resolver.resolve_ipns(&asked).await.unwrap_err();
+
+        assert!(matches!(err, NamesysError::NotFound(_)), "{err:?}");
+        swarm_task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dht_ipns_resolver_did_not_look_when_no_peer_answers() {
+        let (name, _) = signed_ipns_record("/ipfs/bafkqaddwgevxmmraojswg33smq");
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let resolver = DhtIpnsResolver::new(
+            LightDhtClient::new(vec![format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", PeerId::random())])
+                .with_query_timeout(Duration::from_secs(5)),
+        );
+
+        let err = resolver.resolve_ipns(&name).await.unwrap_err();
+
+        assert!(matches!(err, NamesysError::LookupIncomplete(_)), "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dht_ipns_resolver_did_not_look_when_the_lookup_times_out() {
+        let (name, _) = signed_ipns_record("/ipfs/bafkqaddwgevxmmraojswg33smq");
+        // A peer that accepts the connection and never speaks.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let silent = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        let resolver = DhtIpnsResolver::new(
+            LightDhtClient::new(vec![format!("/ip4/127.0.0.1/tcp/{port}/p2p/{}", PeerId::random())])
+                .with_query_timeout(Duration::from_secs(1)),
+        );
+
+        let err = resolver.resolve_ipns(&name).await.unwrap_err();
+
+        assert!(matches!(err, NamesysError::LookupIncomplete(_)), "{err:?}");
+        silent.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn dht_ipns_resolver_did_not_look_with_no_bootstrap_peers() {
+        let (name, _) = signed_ipns_record("/ipfs/bafkqaddwgevxmmraojswg33smq");
+        let resolver = DhtIpnsResolver::new(
+            LightDhtClient::new(Vec::new()).with_query_timeout(Duration::from_secs(1)),
+        );
+
+        let err = resolver.resolve_ipns(&name).await.unwrap_err();
+
+        assert!(matches!(err, NamesysError::LookupIncomplete(_)), "{err:?}");
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     #[ignore = "network smoke test against the public Amino DHT; set ORIVON_IPFS_LIVE_DHT_CID"]
     async fn live_light_dht_finds_public_providers() {
@@ -3575,28 +4394,69 @@ mod tests {
 
     fn signed_ipns_record(value: &str) -> (String, Vec<u8>) {
         let keypair = Keypair::generate_ed25519();
-        let public = keypair.public();
-        let name = Cid::new_v1(
+        let name = ipns_name_of(&keypair);
+        (name, signed_by(&keypair, value, 7))
+    }
+
+    fn ipns_name_of(keypair: &Keypair) -> String {
+        Cid::new_v1(
             LIBP2P_KEY_CODEC,
-            Multihash::<64>::from_bytes(&public.to_peer_id().to_bytes()).unwrap(),
+            Multihash::<64>::from_bytes(&keypair.public().to_peer_id().to_bytes()).unwrap(),
         )
-        .to_string();
-        let data = ipns_data(value);
+        .to_string()
+    }
+
+    fn signed_by(keypair: &Keypair, value: &str, sequence: i128) -> Vec<u8> {
+        let data = ipns_data_at(value, sequence);
         let mut signed = IPNS_SIGNATURE_PREFIX.to_vec();
         signed.extend_from_slice(&data);
         let signature = keypair.sign(&signed).unwrap();
-
-        let entry = TestIpnsEntry {
+        TestIpnsEntry {
             signature_v2: Some(signature),
             data: Some(data),
             ..TestIpnsEntry::default()
-        };
-        (name, entry.encode_to_vec())
+        }
+        .encode_to_vec()
+    }
+
+    #[tokio::test]
+    async fn a_lookup_whose_first_answer_is_sequence_1_and_a_later_one_sequence_2_answers_2() {
+        let keypair = Keypair::generate_ed25519();
+        let name = ipns_name_of(&keypair);
+        let (one, two) = (signed_by(&keypair, "/ipfs/one", 1), signed_by(&keypair, "/ipfs/two", 2));
+        let is_valid = |value: &[u8]| verify_ipns_record(&name, value).is_ok();
+        let mut settling = Settling::new(is_valid, Duration::from_millis(1_500));
+        assert!(settling.found(one), "sequence 1 arrives first and starts the grace");
+        assert!(!settling.found(two), "sequence 2 arrives within it");
+        let best = highest_valid(&name, settling.records).expect("a record verifies");
+        assert_eq!((best.sequence, best.value.as_str()), (2, "/ipfs/two"), "the first valid answer does not win");
+    }
+
+    #[test]
+    fn the_highest_sequence_wins_whatever_its_place_and_a_higher_one_that_does_not_verify_is_not_a_record() {
+        let keypair = Keypair::generate_ed25519();
+        let name = ipns_name_of(&keypair);
+        let stranger = signed_by(&Keypair::generate_ed25519(), "/ipfs/other", 99);
+        let records = vec![
+            signed_by(&keypair, "/ipfs/b", 5),
+            stranger,
+            b"not a record".to_vec(),
+            signed_by(&keypair, "/ipfs/a", 3),
+            signed_by(&keypair, "/ipfs/c", 5),
+        ];
+        let best = highest_valid(&name, records).unwrap();
+        assert_eq!((best.sequence, best.value.as_str()), (5, "/ipfs/b"), "of equal sequences the first to arrive stays");
+        assert!(highest_valid(&name, vec![b"nothing".to_vec()]).is_none());
+        assert!(highest_valid(&name, Vec::new()).is_none());
     }
 
     fn ipns_data(value: &str) -> Vec<u8> {
+        ipns_data_at(value, 7)
+    }
+
+    fn ipns_data_at(value: &str, sequence: i128) -> Vec<u8> {
         let mut map = BTreeMap::new();
-        map.insert("Sequence".to_string(), Ipld::Integer(7));
+        map.insert("Sequence".to_string(), Ipld::Integer(sequence));
         map.insert("TTL".to_string(), Ipld::Integer(300_000_000_000));
         map.insert(
             "Validity".to_string(),
@@ -3740,6 +4600,76 @@ mod tests {
             .put(kad::Record::new(key, value))
             .unwrap();
 
+        let task = tokio::spawn(async move {
+            loop {
+                let _ = swarm.select_next_some().await;
+            }
+        });
+        (peer_id, addr, task)
+    }
+
+    /// The routing table of a server for `spawn_local_dht_record_among_a_crowd`: made-up peers with
+    /// many addresses each, so that every answer it gives lists them and is over 16 KiB.
+    #[derive(NetworkBehaviour)]
+    #[behaviour(prelude = "libp2p::swarm::derive_prelude")]
+    struct CrowdedServer {
+        kad: kad::Behaviour<MemoryStore>,
+        // It dials nobody: a failed dial would take the made-up peers' addresses out of its table.
+        limits: connection_limits::Behaviour,
+    }
+
+    async fn spawn_local_dht_record_among_a_crowd(
+        name: &str,
+        value: Vec<u8>,
+    ) -> (PeerId, Multiaddr, tokio::task::JoinHandle<()>) {
+        let mut swarm = SwarmBuilder::with_new_identity()
+            .with_tokio()
+            .with_tcp(
+                tcp::Config::default(),
+                (tls::Config::new, noise::Config::new),
+                yamux::Config::default,
+            )
+            .unwrap()
+            .with_behaviour(|key| {
+                let peer_id = key.public().to_peer_id();
+                let mut config = kad::Config::new(kad::PROTOCOL_NAME);
+                config.set_query_timeout(Duration::from_secs(5));
+                config.set_periodic_bootstrap_interval(None);
+                config.set_max_packet_size(orivon_ipfs_core::DHT_MAX_MESSAGE_BYTES);
+                let mut kad = kad::Behaviour::with_config(peer_id, MemoryStore::new(peer_id), config);
+                kad.set_mode(Some(kad::Mode::Server));
+                for crowd in 0..30usize {
+                    let stranger = PeerId::random();
+                    for port in 0..30usize {
+                        let addr = format!("/ip4/127.0.0.1/tcp/{}", 20_000 + crowd * 30 + port);
+                        kad.add_address(&stranger, addr.parse().unwrap());
+                    }
+                }
+                CrowdedServer {
+                    kad,
+                    limits: connection_limits::Behaviour::new(
+                        connection_limits::ConnectionLimits::default().with_max_pending_outgoing(Some(0)),
+                    ),
+                }
+            })
+            .unwrap()
+            .build();
+        let peer_id = *swarm.local_peer_id();
+        swarm
+            .listen_on("/ip4/127.0.0.1/tcp/0".parse().unwrap())
+            .unwrap();
+        let addr = loop {
+            if let SwarmEvent::NewListenAddr { address, .. } = swarm.select_next_some().await {
+                break address;
+            }
+        };
+        let key = kad::RecordKey::new(&ipns_dht_record_key(name).unwrap());
+        swarm
+            .behaviour_mut()
+            .kad
+            .store_mut()
+            .put(kad::Record::new(key, value))
+            .unwrap();
         let task = tokio::spawn(async move {
             loop {
                 let _ = swarm.select_next_some().await;

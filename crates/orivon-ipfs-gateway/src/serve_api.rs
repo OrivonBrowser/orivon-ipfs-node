@@ -88,18 +88,28 @@ pub fn routes(state: ServeApiState) -> Router {
         .with_state(state)
 }
 
-/// Adds `x-orivon-node-features: <features>` to the answers to `/health`, which is how a page
-/// learns what this build of the node can do.
+/// Adds `<features>` to the `x-orivon-node-features` header of the answers to `/health`, which is
+/// how a page learns what this build of the node can do. A header the answer already carries (the
+/// gateway's own `add,pin`) keeps its names and these follow.
 pub fn with_features_header(router: Router, features: &'static str) -> Router {
     router.layer(middleware::from_fn(
         move |request: Request, next: Next| async move {
             let is_health = request.uri().path() == "/health";
             let mut response = next.run(request).await;
             if is_health {
-                response.headers_mut().insert(
-                    HeaderName::from_static(FEATURES_HEADER),
-                    HeaderValue::from_static(features),
-                );
+                let named = match response
+                    .headers()
+                    .get(FEATURES_HEADER)
+                    .and_then(|value| value.to_str().ok())
+                {
+                    Some(own) => format!("{own},{features}"),
+                    None => features.to_string(),
+                };
+                if let Ok(value) = HeaderValue::from_str(&named) {
+                    response
+                        .headers_mut()
+                        .insert(HeaderName::from_static(FEATURES_HEADER), value);
+                }
             }
             response
         },
@@ -953,6 +963,26 @@ mod tests {
             let other = reqwest::get(format!("{base}/nothing")).await.unwrap();
             assert!(other.headers().get(FEATURES_HEADER).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn the_features_header_follows_the_names_an_answer_already_carries() {
+        let own = Router::new().route(
+            "/health",
+            get(|| async { ([(FEATURES_HEADER, "add,pin")], "ok") }),
+        );
+        let app = with_features_header(own, "serve,listen");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let response = reqwest::get(format!("{base}/health")).await.unwrap();
+        let all: Vec<&str> = response
+            .headers()
+            .get_all(FEATURES_HEADER)
+            .iter()
+            .map(|value| value.to_str().unwrap())
+            .collect();
+        assert_eq!(all, ["add,pin,serve,listen"]);
     }
 
     #[tokio::test]

@@ -231,6 +231,15 @@ pub(super) struct Reins {
     pub(super) under_way: Arc<std::sync::atomic::AtomicBool>,
 }
 
+impl Reins {
+    /// Those of a walk outside [`Walks`]: nobody takes it over while what comes with them is held.
+    pub(super) fn own() -> (oneshot::Sender<HandOver>, Self) {
+        let (held, hand_over) = oneshot::channel();
+        let under_way = Arc::default();
+        (held, Self { hand_over, under_way })
+    }
+}
+
 struct Walk {
     id: u64,
     waiting: watch::Sender<usize>,
@@ -243,6 +252,10 @@ struct Walk {
 impl Walk {
     fn unasked(&self) -> bool {
         *self.waiting.borrow() == 0
+    }
+
+    fn can_be_taken_over(&self) -> bool {
+        self.unasked() && !self.under_way.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
@@ -433,9 +446,7 @@ impl Walks {
             let key = state
                 .walks
                 .iter()
-                .filter(|(_, walk)| {
-                    walk.unasked() && !walk.under_way.load(std::sync::atomic::Ordering::Relaxed)
-                })
+                .filter(|(_, walk)| walk.can_be_taken_over())
                 .max_by_key(|(_, walk)| walk.unasked_since)
                 .map(|(key, _)| key.clone())?;
             let walk = state.walks.remove(&key)?;

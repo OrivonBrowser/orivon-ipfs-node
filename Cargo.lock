@@ -1690,6 +1690,7 @@ dependencies = [
  "libp2p-autonat",
  "libp2p-connection-limits",
  "libp2p-core",
+ "libp2p-dcutr",
  "libp2p-dns",
  "libp2p-identify",
  "libp2p-identity",
@@ -1781,6 +1782,26 @@ dependencies = [
  "thiserror 2.0.18",
  "tracing",
  "unsigned-varint 0.8.0",
+ "web-time",
+]
+
+[[package]]
+name = "libp2p-dcutr"
+version = "0.14.1"
+dependencies = [
+ "asynchronous-codec",
+ "either",
+ "futures",
+ "futures-bounded",
+ "futures-timer",
+ "hashlink 0.10.0",
+ "libp2p-core",
+ "libp2p-identity",
+ "libp2p-swarm",
+ "quick-protobuf",
+ "quick-protobuf-codec",
+ "thiserror 2.0.18",
+ "tracing",
  "web-time",
 ]
 
@@ -1891,6 +1912,7 @@ checksum = "805a555148522cb3414493a5153451910cb1a146c53ffbf4385708349baf62b7"
 dependencies = [
  "futures",
  "libp2p-core",
+ "libp2p-dcutr",
  "libp2p-identify",
  "libp2p-identity",
  "libp2p-kad",
@@ -2052,8 +2074,6 @@ dependencies = [
 [[package]]
 name = "libp2p-tcp"
 version = "0.44.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb6585b9309699f58704ec9ab0bb102eca7a3777170fa91a8678d73ca9cafa93"
 dependencies = [
  "futures",
  "futures-timer",
@@ -2540,8 +2560,12 @@ dependencies = [
  "bytes",
  "cid",
  "clap",
+ "data-encoding",
  "futures",
  "http",
+ "http-body",
+ "hyper-util",
+ "libp2p-identity",
  "mime_guess",
  "orivon-ipfs-core",
  "orivon-ipfs-namesys",
@@ -2552,9 +2576,11 @@ dependencies = [
  "orivon-ipfs-unixfs",
  "prost",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
+ "time",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -2631,6 +2657,7 @@ dependencies = [
  "libp2p-identity",
  "libp2p-tcp",
  "multihash",
+ "orivon-ipfs-core",
  "orivon-ipfs-dns",
  "orivon-ipfs-namesys",
  "prost",
@@ -2671,14 +2698,19 @@ dependencies = [
 name = "orivon-ipfs-store"
 version = "0.4.4"
 dependencies = [
+ "chacha20poly1305",
  "cid",
+ "getrandom 0.2.17",
+ "hkdf",
  "orivon-ipfs-core",
  "parking_lot",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
+ "tracing",
 ]
 
 [[package]]

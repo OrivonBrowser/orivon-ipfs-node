@@ -32,7 +32,22 @@ pub struct Loaded {
 struct State {
     roots: Arc<Vec<CertificateDer<'static>>>,
     loaded: Loaded,
+    #[cfg_attr(test, allow(dead_code))]
     config: Arc<ClientConfig>,
+}
+
+/// Which set of roots a connection was made under: another one from every `install_from` on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Generation(u64);
+
+#[cfg(not(test))]
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+// In this crate's own tests a thread has a pool of kept connections of its own, so the roots one
+// test installs never cost another its connections.
+#[cfg(test)]
+thread_local! {
+    static GENERATION: AtomicU64 = const { AtomicU64::new(0) };
 }
 
 static REFUSALS: AtomicU64 = AtomicU64::new(0);
@@ -63,11 +78,11 @@ fn client_config_with(extra: &[CertificateDer<'static>]) -> Arc<ClientConfig> {
         // Every entry was accepted by a store when the file was read.
         let _ = roots.add(root.clone());
     }
-    Arc::new(
-        ClientConfig::builder()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
-    )
+    let mut config = ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Arc::new(config)
 }
 
 /// The usable certificates of a PEM text, and how many entries were not one.
@@ -91,7 +106,7 @@ fn parse(text: &str) -> (Vec<CertificateDer<'static>>, usize) {
 }
 
 /// Reads the roots of `path` and trusts them from here on, in every client
-/// built afterwards. A file that is absent, empty or partly unreadable is
+/// built afterwards; a connection kept from before is not used again. A file that is absent, empty or partly unreadable is
 /// never a failure: what can be read is used.
 pub fn install_from(path: &Path) -> Loaded {
     let mut bytes = Vec::new();
@@ -120,7 +135,19 @@ pub fn install_from(path: &Path) -> Loaded {
         loaded,
         config,
     };
+    #[cfg(not(test))]
+    GENERATION.fetch_add(1, Ordering::SeqCst);
+    #[cfg(test)]
+    GENERATION.with(|generation| generation.fetch_add(1, Ordering::SeqCst));
     loaded
+}
+
+/// The set of roots in force now.
+pub(crate) fn in_force() -> Generation {
+    #[cfg(not(test))]
+    return Generation(GENERATION.load(Ordering::SeqCst));
+    #[cfg(test)]
+    GENERATION.with(|generation| Generation(generation.load(Ordering::SeqCst)))
 }
 
 fn read() -> std::sync::RwLockReadGuard<'static, State> {
@@ -138,8 +165,28 @@ pub fn certificates() -> Arc<Vec<CertificateDer<'static>>> {
     read().roots.clone()
 }
 
+#[cfg(not(test))]
 pub(crate) fn client_config() -> Arc<ClientConfig> {
     read().config.clone()
+}
+
+/// The certificates this crate's own test servers present, trusted beside the roots.
+#[cfg(test)]
+pub(crate) static TEST_ROOTS: std::sync::Mutex<Vec<CertificateDer<'static>>> =
+    std::sync::Mutex::new(Vec::new());
+
+// Tests add certificates between calls, so the configuration is made at each one.
+#[cfg(test)]
+pub(crate) fn client_config() -> Arc<ClientConfig> {
+    let mut roots = certificates().to_vec();
+    roots.extend(
+        TEST_ROOTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .iter()
+            .cloned(),
+    );
+    client_config_with(&roots)
 }
 
 /// A `reqwest` client builder that trusts the extra roots too.

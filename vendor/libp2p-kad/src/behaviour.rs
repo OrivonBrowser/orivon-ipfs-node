@@ -279,6 +279,15 @@ impl Config {
         self
     }
 
+    /// Sets how long a peer of an iterative query may take to answer before the query goes on without it (the default is 10 seconds).
+    ///
+    /// A walk to the closest peers ends only when every peer it asked has answered or failed, so one peer that never answers
+    /// holds the walk for this long.
+    pub fn set_peer_timeout(&mut self, timeout: Duration) -> &mut Self {
+        self.query_config.peer_timeout = timeout;
+        self
+    }
+
     /// Require iterative queries to use disjoint paths for increased resiliency
     /// in the presence of potentially adversarial nodes.
     ///
@@ -890,6 +899,29 @@ where
             phase: PutRecordPhase::GetClosestPeers,
         };
         Ok(self.queries.add_iter_closest(target.clone(), peers, info))
+    }
+
+    /// How many peers have taken the record of the `put_record` query `id` so far: `Some(0)` while
+    /// the query still looks for the peers closest to the key, and `None` for a query that is not a
+    /// put in progress. Orivon addition: it lets a caller answer once enough peers hold a record while
+    /// the query goes on to the rest (see vendor/libp2p-kad/ORIVON.md).
+    pub fn put_record_successes(&self, id: &QueryId) -> Option<usize> {
+        match &self.queries.get(id)?.info {
+            QueryInfo::PutRecord { phase: PutRecordPhase::GetClosestPeers, .. } => Some(0),
+            QueryInfo::PutRecord { phase: PutRecordPhase::PutRecord { success, .. }, .. } => {
+                Some(success.len())
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the `put_record` query `id` has finished looking for the peers closest to the key and is
+    /// sending the record to them. Orivon addition, with `put_record_successes`.
+    pub fn put_record_sending(&self, id: &QueryId) -> bool {
+        matches!(
+            self.queries.get(id).map(|query| &query.info),
+            Some(QueryInfo::PutRecord { phase: PutRecordPhase::PutRecord { .. }, .. })
+        )
     }
 
     /// Stores a record at specific peers, without storing it locally.

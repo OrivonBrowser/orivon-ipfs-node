@@ -8,10 +8,10 @@ use libp2p::swarm::{
 use std::task::{Context, Poll};
 use tokio::task::JoinHandle;
 
-type TestBlock = (Cid, Vec<u8>);
+pub(super) type TestBlock = (Cid, Vec<u8>);
 
 /// `count` blocks of `size` bytes, no two alike.
-fn blocks(count: u8, size: usize) -> Vec<TestBlock> {
+pub(super) fn blocks(count: u8, size: usize) -> Vec<TestBlock> {
     (0..count)
         .map(|n| {
             let data = vec![n; size];
@@ -21,7 +21,7 @@ fn blocks(count: u8, size: usize) -> Vec<TestBlock> {
         .collect()
 }
 
-fn message_with(blocks: &[TestBlock]) -> Vec<u8> {
+pub(super) fn message_with(blocks: &[TestBlock]) -> Vec<u8> {
     let blocks: Vec<_> = blocks
         .iter()
         .map(|(cid, data)| (*cid, data.as_slice()))
@@ -30,16 +30,16 @@ fn message_with(blocks: &[TestBlock]) -> Vec<u8> {
 }
 
 /// A peer whose answers the test writes.
-struct StandIn {
+pub(super) struct StandIn {
     control: StreamControl,
-    wants: IncomingStreams,
-    target: BitswapPeer,
+    pub(super) wants: IncomingStreams,
+    pub(super) target: BitswapPeer,
     connection_closed: oneshot::Receiver<()>,
     swarm: JoinHandle<()>,
 }
 
 impl StandIn {
-    async fn start() -> Self {
+    pub(super) async fn start() -> Self {
         let swarm = build_test_stream_swarm();
         let control = swarm.behaviour().new_control();
         Self::listen(swarm, control).await
@@ -84,13 +84,13 @@ impl StandIn {
     }
 
     /// Who asked, and the stream it asked on.
-    async fn want(&mut self) -> (PeerId, Libp2pStream) {
+    pub(super) async fn want(&mut self) -> (PeerId, Libp2pStream) {
         let (asker, mut stream) = self.wants.next().await.unwrap();
         read_length_prefixed(&mut stream, 4096).await.unwrap();
         (asker, stream)
     }
 
-    async fn own_stream(&mut self, asker: PeerId) -> Libp2pStream {
+    pub(super) async fn own_stream(&mut self, asker: PeerId) -> Libp2pStream {
         self.control.open_stream(asker, bitswap()).await.unwrap()
     }
 }
@@ -101,11 +101,11 @@ impl Drop for StandIn {
     }
 }
 
-fn bitswap() -> StreamProtocol {
+pub(super) fn bitswap() -> StreamProtocol {
     StreamProtocol::new("/ipfs/bitswap/1.2.0")
 }
 
-async fn write(stream: &mut Libp2pStream, message: &[u8]) {
+pub(super) async fn write(stream: &mut Libp2pStream, message: &[u8]) {
     let _ = write_length_prefixed(stream, message).await;
     let _ = stream.flush().await;
 }
@@ -372,7 +372,6 @@ async fn a_block_that_has_come_counts_for_more_than_the_last_refusal() {
         let (incoming, results) = mpsc::unbounded_channel();
         let block = BitswapFetchBatchResult {
             requested_blocks: HashMap::from([(cid, data.clone())]),
-            extra_blocks: Vec::new(),
             source_peer: None,
             source_transport: None,
             source_addr: None,

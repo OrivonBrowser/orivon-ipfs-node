@@ -1,6 +1,6 @@
 # libp2p-kad 0.48.0 as Orivon uses it
 
-This is the crates.io release `libp2p-kad` 0.48.0 with two changes, both in `src/behaviour.rs`.
+This is the crates.io release `libp2p-kad` 0.48.0 with three changes, all in `src/behaviour.rs`.
 
 **Addresses of the providers a lookup hears.**
 
@@ -25,4 +25,13 @@ lookup's result.
 one more says how many requests the sending phase made. The release logs neither, and the first is
 the only way to see that a walk which failed to dial the nearest peers stored the record elsewhere.
 
-The directory and the `libp2p-kad` line of `[patch.crates-io]` go when neither change is needed.
+**How far a put has got.** `Behaviour::put_record_successes(&QueryId)` says how many peers have taken the record of a
+running `put_record` query, and `put_record_sending(&QueryId)` whether the query has found the closest peers and is sending
+to them. The release reports a put only when it ends, so a caller cannot answer "the record is out" before the slowest of
+twenty peers has answered. Read-only: nothing about the query changes.
+
+**How long a walk waits for a peer.** `Config::set_peer_timeout(Duration)` sets the time an iterative query gives a peer to answer before it goes on
+without it. The release fixes it at 10 seconds, and a walk to the closest peers ends only when every peer it asked has answered or failed, so one
+peer that never answers held every put of a record for 10 seconds.
+
+The directory and the `libp2p-kad` line of `[patch.crates-io]` go when none of these changes is needed.
